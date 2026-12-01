@@ -1,0 +1,158 @@
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+
+pub struct WasapiPlayer {
+    audio_client: IAudioClient,
+    render_client: IAudioRenderClient,
+    mix_rate: u32,
+    mix_channels: u16,
+    buffer_frames: u32,
+}
+
+impl WasapiPlayer {
+    pub fn open_default() -> Result<Self, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("IMMDeviceEnumerator failed: {e}"))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
+            let audio_client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("IAudioClient activate failed: {e}"))?;
+
+            let fmt_ptr = audio_client
+                .GetMixFormat()
+                .map_err(|e| format!("GetMixFormat failed: {e}"))?;
+            let mix_rate = (*fmt_ptr).nSamplesPerSec;
+            let mix_channels = (*fmt_ptr).nChannels;
+
+            // 100ms shared-mode buffer (1_000_000 100-ns units)
+            let hns_buffer = 1_000_000i64;
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    hns_buffer,
+                    0,
+                    fmt_ptr,
+                    None,
+                )
+                .map_err(|e| {
+                    CoTaskMemFree(Some(fmt_ptr as *const _));
+                    format!("IAudioClient::Initialize failed: {e}")
+                })?;
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+
+            let buffer_frames = audio_client
+                .GetBufferSize()
+                .map_err(|e| format!("GetBufferSize failed: {e}"))?;
+            let render_client: IAudioRenderClient = audio_client
+                .GetService()
+                .map_err(|e| format!("IAudioRenderClient failed: {e}"))?;
+            audio_client
+                .Start()
+                .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
+
+            Ok(Self {
+                audio_client,
+                render_client,
+                mix_rate,
+                mix_channels,
+                buffer_frames,
+            })
+        }
+    }
+
+    pub fn write_interleaved_stereo(&self, pcm_lr: &[f32], src_rate: u32) {
+        if pcm_lr.is_empty() || src_rate == 0 {
+            return;
+        }
+        let resampled = resample_stereo(pcm_lr, src_rate, self.mix_rate);
+        let frames_in = resampled.len() / 2;
+        if frames_in == 0 {
+            return;
+        }
+
+        let mut offset = 0usize;
+        while offset < frames_in {
+            unsafe {
+                let padding = self.audio_client.GetCurrentPadding().unwrap_or(0);
+                let avail = self.buffer_frames.saturating_sub(padding) as usize;
+                if avail == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                    continue;
+                }
+                let to_write = avail.min(frames_in - offset);
+                if let Ok(buf_ptr) = self.render_client.GetBuffer(to_write as u32) {
+                    let dst = std::slice::from_raw_parts_mut(
+                        buf_ptr as *mut f32,
+                        to_write * self.mix_channels as usize,
+                    );
+                    for i in 0..to_write {
+                        let l = resampled[(offset + i) * 2];
+                        let r = resampled[(offset + i) * 2 + 1];
+                        let base = i * self.mix_channels as usize;
+                        if self.mix_channels == 1 {
+                            dst[base] = (l + r) * 0.5;
+                        } else {
+                            dst[base] = l;
+                            dst[base + 1] = r;
+                            for c in 2..self.mix_channels as usize {
+                                dst[base + c] = 0.0;
+                            }
+                        }
+                    }
+                    let _ = self.render_client.ReleaseBuffer(to_write as u32, 0);
+                } else {
+                    break;
+                }
+                offset += to_write;
+            }
+        }
+    }
+}
+
+impl Drop for WasapiPlayer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.audio_client.Stop();
+        }
+    }
+}
+
+fn resample_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if src_rate == dst_rate {
+        return input.to_vec();
+    }
+    let src_frames = input.len() / 2;
+    if src_frames < 2 {
+        return input.to_vec();
+    }
+    let ratio = dst_rate as f64 / src_rate as f64;
+    let dst_frames = ((src_frames as f64) * ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+
+    for i in 0..dst_frames {
+        let pos = (i as f64) / ratio;
+        let idx = (pos.floor() as usize).min(src_frames - 2);
+        let frac = (pos - idx as f64) as f32;
+        let l = input[idx * 2] * (1.0 - frac) + input[(idx + 1) * 2] * frac;
+        let r = input[idx * 2 + 1] * (1.0 - frac) + input[(idx + 1) * 2 + 1] * frac;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn _check_wave_fmt_size() -> usize {
+    std::mem::size_of::<WAVEFORMATEX>()
+}

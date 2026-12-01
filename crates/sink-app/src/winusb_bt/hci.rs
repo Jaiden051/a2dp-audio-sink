@@ -1,0 +1,61 @@
+/// Minimal Bluetooth Classic HCI packet builders and event parsers for USB HCI dongles.
+
+pub const HCI_RESET: u16 = 0x0C03;
+pub const HCI_SET_EVENT_MASK: u16 = 0x0C01;
+pub const HCI_WRITE_LOCAL_NAME: u16 = 0x0C13;
+pub const HCI_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
+pub const HCI_WRITE_CLASS_OF_DEVICE: u16 = 0x0C24;
+pub const HCI_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
+pub const HCI_CREATE_CONNECTION: u16 = 0x0405;
+pub const HCI_DISCONNECT: u16 = 0x0406;
+pub const HCI_ACCEPT_CONNECTION_REQ: u16 = 0x0409;
+#[allow(dead_code)]
+pub const HCI_LINK_KEY_REQUEST_REPLY: u16 = 0x040B;
+pub const HCI_LINK_KEY_REQUEST_NEG_REPLY: u16 = 0x040C;
+pub const HCI_IO_CAPABILITY_REQUEST_REPLY: u16 = 0x042B;
+pub const HCI_USER_CONFIRMATION_REQUEST_REPLY: u16 = 0x042C;
+
+pub fn parse_mac(mac: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = mac.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    // HCI BD_ADDR is little-endian on the wire
+    for i in 0..6 {
+        out[5 - i] = u8::from_str_radix(parts[i], 16).ok()?;
+    }
+    Some(out)
+}
+
+#[allow(dead_code)]
+pub fn format_bd_addr_le(addr: &[u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+    )
+}
+
+pub fn build_write_local_name(name: &str) -> Vec<u8> {
+    let mut buf = vec![0u8; 248];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(247);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf
+}
+
+pub fn build_write_cod_audio_sink() -> Vec<u8> {
+    // Class of Device: Audio/Video (0x04), Loudspeaker (0x14), Rendering + Audio service (0x240414)
+    vec![0x14, 0x04, 0x24]
+}
+
+pub fn build_create_connection(bd_addr_le: [u8; 6]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(13);
+    p.extend_from_slice(&bd_addr_le);
+    p.extend_from_slice(&0xCC18u16.to_le_bytes()); // Packet Type: DM1/DH1/DM3/DH3/DM5/DH5
+    p.push(0x02); // Page Scan Repetition Mode: R2
+    p.push(0x00); // Reserved
+    p.extend_from_slice(&0x0000u16.to_le_bytes()); // Clock offset
+    p.push(0x01); // Allow role switch
+    p
+}

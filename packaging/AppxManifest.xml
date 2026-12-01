@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 rescap">
+  <Identity
+    Name="Jaiden051.A2DPAudioSink"
+    Publisher="CN=Jaiden051"
+    Version="0.1.0.0" />
+  <Properties>
+    <DisplayName>A2DP Audio Sink</DisplayName>
+    <PublisherDisplayName>Jaiden051</PublisherDisplayName>
+    <Logo>assets\icon.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application
+      Id="A2DPAudioSink"
+      Executable="a2dp-audio-sink.exe"
+      EntryPoint="Windows.FullTrustApplication"
+      uap10:RuntimeBehavior="packagedClassicApp"
+      uap10:TrustLevel="mediumIL">
+      <uap:VisualElements
+        DisplayName="A2DP Audio Sink"
+        Description="Windows Bluetooth A2DP Audio Sink Tray Utility"
+        BackgroundColor="#FFFFFF"
+        Square150x150Logo="assets\icon.png"
+        Square44x44Logo="assets\icon.png" />
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="phoneLineTransportManagement" />
+    <DeviceCapability Name="bluetooth" />
+  </Capabilities>
+</Package>

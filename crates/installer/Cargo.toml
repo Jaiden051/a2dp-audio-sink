@@ -1,0 +1,27 @@
+[package]
+name = "a2dp-audio-sink-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "a2dp-audio-sink-setup"
+path = "src/main.rs"
+
+[dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com_StructuredStorage",
+] }
+
+[build-dependencies]
+embed-resource = "3.0"

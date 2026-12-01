@@ -1,0 +1,23 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run build-release.ps1
+        shell: pwsh
+        run: .\scripts\build-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a2dp-audio-sink-windows-x64
+          path: |
+            dist/a2dp-audio-sink.exe
+            dist/a2dp-audio-sink-setup.exe
