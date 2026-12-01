@@ -38,6 +38,7 @@ pub struct DiscoveredDevice {
     pub status: ConnectionStatus,
     pub active_codec: String,
     pub hfp_status: String,
+    pub audio_signal_active: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,6 +129,7 @@ impl SharedState {
                     } else {
                         "Off".into()
                     },
+                    audio_signal_active: false,
                 });
             }
         }
@@ -162,6 +164,7 @@ pub fn notify_ui(state: &AppStateHandle) {
 #[derive(Debug, Clone)]
 pub enum NativeCommand {
     Connect(String),
+    RestartAudio(String),
     QuickDisconnectAll,
     DisconnectDevice(String),
     RefreshPolicies,

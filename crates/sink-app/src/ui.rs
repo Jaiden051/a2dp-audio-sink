@@ -7,7 +7,7 @@ use crate::events::{
 use crate::tray::{
     add_tray_icon, remove_tray_icon, show_tray_menu, update_tray_icon, CMD_DEVICE_BASE, CMD_EXIT,
     CMD_MEDIA_NEXT, CMD_MEDIA_PLAY_PAUSE, CMD_MEDIA_PREV, CMD_OPEN_WINDOW, CMD_QUICK_DISCONNECT,
-    CMD_TOGGLE_AUTOSTART, WM_TRAY_CALLBACK,
+    CMD_RESTART_AUDIO, CMD_TOGGLE_AUTOSTART, WM_TRAY_CALLBACK,
 };
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -56,6 +56,7 @@ const ID_CHK_AUTOSTART: i32 = 117;
 const ID_LBL_DONGLE: i32 = 118;
 const ID_LBL_BANNER: i32 = 119;
 const ID_BTN_HIDE: i32 = 120;
+const ID_BTN_RESTART_AUDIO: i32 = 121;
 
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
@@ -265,7 +266,7 @@ pub fn run_ui_loop(
             0,
             16,
             196,
-            110,
+            72,
             28,
             ID_BTN_CONNECT,
             font_bold,
@@ -273,14 +274,27 @@ pub fn run_ui_loop(
         let ctrl_btn_disconnect = make_child(
             hwnd,
             "BUTTON",
-            "Quick Disconnect",
+            "Disconnect",
             BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             0,
-            132,
+            92,
             196,
-            119,
+            78,
             28,
             ID_BTN_QUICK_DISCONNECT,
+            font_regular,
+        );
+        let _ = make_child(
+            hwnd,
+            "BUTTON",
+            "Restart",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            0,
+            174,
+            196,
+            77,
+            28,
+            ID_BTN_RESTART_AUDIO,
             font_regular,
         );
 
@@ -553,9 +567,18 @@ fn refresh_ui(hwnd: HWND) {
                 } else {
                     d.active_codec.as_str()
                 };
+                let sig_note = if d.status == ConnectionStatus::Connected {
+                    if d.audio_signal_active {
+                        " [Audio Active]"
+                    } else {
+                        " [Idle/Silent]"
+                    }
+                } else {
+                    ""
+                };
                 set_ctrl_text(
                     ctx.ctrl_lbl_dev_status,
-                    &format!("{} - {}", d.status.label(), codec_note),
+                    &format!("{} - {}{sig_note}", d.status.label(), codec_note),
                 );
                 set_ctrl_text(ctx.ctrl_lbl_hfp_status, &format!("HFP: {}", d.hfp_status));
             }
@@ -792,6 +815,20 @@ unsafe extern "system" fn wnd_proc(
                         let _ = ctx.native_tx.send(NativeCommand::QuickDisconnectAll);
                         let _ = ctx.winusb_tx.send(WinUsbCommand::DisconnectAll);
                         let _ = ctx.hfp_tx.send(HfpCommand::DisconnectAll);
+                    }
+                    x if x == ID_BTN_RESTART_AUDIO as usize || x == CMD_RESTART_AUDIO => {
+                        let target = ctx.mut_state.borrow().selected_device_id.clone().or_else(|| {
+                            ctx.state
+                                .lock()
+                                .unwrap()
+                                .devices
+                                .values()
+                                .find(|d| d.status == ConnectionStatus::Connected)
+                                .map(|d| d.id.clone())
+                        });
+                        if let Some(sel_id) = target {
+                            let _ = ctx.native_tx.send(NativeCommand::RestartAudio(sel_id));
+                        }
                     }
                     x if x == ID_COMBO_BACKEND as usize && code == CBN_SELCHANGE => {
                         let idx = SendMessageW(ctx.ctrl_combo_backend, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;

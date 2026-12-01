@@ -18,6 +18,7 @@ pub const WM_TRAY_CALLBACK: u32 = WM_APP + 10;
 pub const TRAY_ICON_ID: u32 = 1;
 
 pub const CMD_QUICK_DISCONNECT: usize = 1001;
+pub const CMD_RESTART_AUDIO: usize = 1008;
 pub const CMD_MEDIA_PLAY_PAUSE: usize = 1002;
 pub const CMD_MEDIA_NEXT: usize = 1003;
 pub const CMD_MEDIA_PREV: usize = 1004;
@@ -140,6 +141,8 @@ pub fn show_tray_menu(hwnd: HWND, state: &AppStateHandle) -> Vec<String> {
             MF_STRING | MF_GRAYED
         };
         let _ = AppendMenuW(hmenu, qd_flags, CMD_QUICK_DISCONNECT, PCWSTR(qd.as_ptr()));
+        let ra = to_wide_null("Restart Audio Stream");
+        let _ = AppendMenuW(hmenu, qd_flags, CMD_RESTART_AUDIO, PCWSTR(ra.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
         if devices.is_empty() {

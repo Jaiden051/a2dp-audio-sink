@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod a2dp_audio_diag;
 mod autostart;
 mod config;
 mod events;
@@ -47,6 +48,12 @@ fn run_self_test() -> i32 {
     let dongle = winusb_bt::dongle::scan_winusb_dongle();
     println!("OK: WinUSB scan: {} (detected={})", dongle.description, dongle.detected);
     println!("OK: Start-on-boot enabled: {}", autostart::is_start_on_boot_enabled());
+    for line in native_a2dp::probe_paired_a2dp_devices() {
+        println!("OK: Paired A2DP: {line}");
+    }
+    for line in a2dp_audio_diag::probe_capture_endpoints_summary() {
+        println!("OK: Capture endpoint: {line}");
+    }
     0
 }
 
