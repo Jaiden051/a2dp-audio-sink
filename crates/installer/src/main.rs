@@ -7,6 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetBkMode, SetTextColor, HBRUSH, HFONT, TRANSPARENT};
@@ -64,8 +65,22 @@ struct SetupUi {
     lbl_status: HWND,
 }
 
+impl Drop for SetupUi {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.white_brush);
+            let _ = DeleteObject(self.font_regular);
+            let _ = DeleteObject(self.font_bold);
+        }
+    }
+}
+
 thread_local! {
-    static SETUP_UI: RefCell<Option<SetupUi>> = const { RefCell::new(None) };
+    static SETUP_UI: RefCell<Option<Rc<SetupUi>>> = const { RefCell::new(None) };
+}
+
+fn get_setup_ui() -> Option<Rc<SetupUi>> {
+    SETUP_UI.with(|c| c.borrow().clone())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -559,7 +574,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
         );
 
         SETUP_UI.with(|c| {
-            *c.borrow_mut() = Some(SetupUi {
+            *c.borrow_mut() = Some(Rc::new(SetupUi {
                 white_brush,
                 font_regular,
                 font_bold,
@@ -570,7 +585,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
                 chk_launch,
                 btn_install,
                 lbl_status,
-            });
+            }));
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -595,9 +610,7 @@ unsafe extern "system" fn setup_wnd_proc(
             SetTextColor(hdc, COLORREF(0x00000000));
             SetBkColor(hdc, COLORREF(0x00FFFFFF));
             SetBkMode(hdc, TRANSPARENT);
-            let br = SETUP_UI
-                .with(|c| c.borrow().as_ref().map(|x| x.white_brush))
-                .unwrap_or_default();
+            let br = get_setup_ui().map(|x| x.white_brush).unwrap_or_default();
             LRESULT(br.0 as isize)
         }
         WM_COMMAND => {
@@ -605,9 +618,7 @@ unsafe extern "system" fn setup_wnd_proc(
             if id == ID_BTN_CLOSE {
                 let _ = DestroyWindow(hwnd);
             } else if id == ID_BTN_INSTALL {
-                SETUP_UI.with(|c| {
-                    let opt = c.borrow();
-                    let Some(ui) = opt.as_ref() else { return };
+                if let Some(ui) = get_setup_ui() {
                     let mut buf = [0u16; 512];
                     let len = GetWindowTextW(ui.edit_dir, &mut buf) as usize;
                     let dir_str = String::from_utf16_lossy(&buf[..len]);
@@ -628,7 +639,7 @@ unsafe extern "system" fn setup_wnd_proc(
                     };
                     let w = wide(&msg_txt);
                     let _ = SetWindowTextW(ui.lbl_status, PCWSTR(w.as_ptr()));
-                });
+                }
             }
             LRESULT(0)
         }
@@ -638,11 +649,7 @@ unsafe extern "system" fn setup_wnd_proc(
         }
         WM_DESTROY => {
             SETUP_UI.with(|c| {
-                if let Some(ui) = c.borrow_mut().take() {
-                    let _ = DeleteObject(ui.white_brush);
-                    let _ = DeleteObject(ui.font_regular);
-                    let _ = DeleteObject(ui.font_bold);
-                }
+                c.borrow_mut().take();
             });
             PostQuitMessage(0);
             LRESULT(0)

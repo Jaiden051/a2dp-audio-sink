@@ -12,6 +12,7 @@ use crate::tray::{
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -64,15 +65,19 @@ const LB_RESETCONTENT: u32 = 0x0184;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 
+struct UiMutState {
+    tray_device_ids: Vec<String>,
+    list_device_ids: Vec<String>,
+    selected_device_id: Option<String>,
+}
+
 struct UiContext {
     state: AppStateHandle,
     native_tx: Sender<NativeCommand>,
     media_tx: Sender<MediaCommand>,
     hfp_tx: Sender<HfpCommand>,
     winusb_tx: Sender<WinUsbCommand>,
-    tray_device_ids: Vec<String>,
-    list_device_ids: Vec<String>,
-    selected_device_id: Option<String>,
+    mut_state: RefCell<UiMutState>,
     white_brush: HBRUSH,
     panel_brush: HBRUSH,
     border_pen: HPEN,
@@ -100,8 +105,25 @@ struct UiContext {
     ctrl_lbl_banner: HWND,
 }
 
+impl Drop for UiContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.white_brush);
+            let _ = DeleteObject(self.panel_brush);
+            let _ = DeleteObject(self.border_pen);
+            let _ = DeleteObject(self.black_pen);
+            let _ = DeleteObject(self.font_regular);
+            let _ = DeleteObject(self.font_bold);
+        }
+    }
+}
+
 thread_local! {
-    static UI_CTX: RefCell<Option<UiContext>> = const { RefCell::new(None) };
+    static UI_CTX: RefCell<Option<Rc<UiContext>>> = const { RefCell::new(None) };
+}
+
+fn get_ui_ctx() -> Option<Rc<UiContext>> {
+    UI_CTX.with(|c| c.borrow().clone())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -377,15 +399,17 @@ pub fn run_ui_loop(
 
         let selected_device_id = state.lock().unwrap().config.last_selected_device_id.clone();
         UI_CTX.with(|c| {
-            *c.borrow_mut() = Some(UiContext {
+            *c.borrow_mut() = Some(Rc::new(UiContext {
                 state: state.clone(),
                 native_tx,
                 media_tx,
                 hfp_tx,
                 winusb_tx,
-                tray_device_ids: Vec::new(),
-                list_device_ids: Vec::new(),
-                selected_device_id,
+                mut_state: RefCell::new(UiMutState {
+                    tray_device_ids: Vec::new(),
+                    list_device_ids: Vec::new(),
+                    selected_device_id,
+                }),
                 white_brush,
                 panel_brush,
                 border_pen,
@@ -409,7 +433,7 @@ pub fn run_ui_loop(
                 ctrl_chk_autostart,
                 ctrl_lbl_dongle,
                 ctrl_lbl_banner,
-            });
+            }));
         });
 
         add_tray_icon(hwnd, &state);
@@ -428,158 +452,167 @@ pub fn run_ui_loop(
 }
 
 fn refresh_ui(hwnd: HWND) {
-    UI_CTX.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let Some(ctx) = opt.as_mut() else {
-            return;
-        };
+    let Some(ctx) = get_ui_ctx() else {
+        return;
+    };
 
-        update_tray_icon(hwnd, &ctx.state);
+    update_tray_icon(hwnd, &ctx.state);
 
-        let (devices, now_playing, dongle, banner, hfp_global, boot_enabled, cfg_devices) = {
-            let g = ctx.state.lock().unwrap();
-            (
-                g.ordered_devices(),
-                g.now_playing.clone(),
-                g.dongle.clone(),
-                g.status_banner.clone(),
-                g.hfp_global_status.clone(),
-                g.config.start_on_boot,
-                g.config.devices.clone(),
-            )
-        };
+    let (devices, now_playing, dongle, banner, hfp_global, boot_enabled, cfg_devices) = {
+        let g = ctx.state.lock().unwrap();
+        (
+            g.ordered_devices(),
+            g.now_playing.clone(),
+            g.dongle.clone(),
+            g.status_banner.clone(),
+            g.hfp_global_status.clone(),
+            g.config.start_on_boot,
+            g.config.devices.clone(),
+        )
+    };
 
-        unsafe {
-            let _ = SendMessageW(ctx.ctrl_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            ctx.list_device_ids.clear();
-
-            if ctx.selected_device_id.is_none() && !devices.is_empty() {
-                ctx.selected_device_id = Some(devices[0].id.clone());
+    let (selected_id, list_ids, list_lines, sel_idx) = {
+        let mut ms = ctx.mut_state.borrow_mut();
+        ms.list_device_ids.clear();
+        if ms.selected_device_id.is_none() && !devices.is_empty() {
+            ms.selected_device_id = Some(devices[0].id.clone());
+        } else if let Some(ref cur) = ms.selected_device_id {
+            if !devices.is_empty() && !devices.iter().any(|d| &d.id == cur) {
+                ms.selected_device_id = Some(devices[0].id.clone());
             }
+        }
 
-            let mut sel_idx: isize = -1;
-            for (i, d) in devices.iter().enumerate() {
-                let tag = match d.status {
-                    ConnectionStatus::Connected => "[Connected]",
-                    ConnectionStatus::Connecting => "[Connecting]",
-                    ConnectionStatus::Listening => "[Ready]",
-                    ConnectionStatus::Cooldown => "[Cooldown]",
-                    ConnectionStatus::Disconnected => "[Offline]",
-                };
-                let line = format!("{tag} {}", d.name);
-                let lw = wide(&line);
-                let _ = SendMessageW(ctx.ctrl_list, LB_ADDSTRING, WPARAM(0), LPARAM(lw.as_ptr() as isize));
-                ctx.list_device_ids.push(d.id.clone());
-                if ctx.selected_device_id.as_deref() == Some(d.id.as_str()) {
-                    sel_idx = i as isize;
-                }
+        let mut lines = Vec::with_capacity(devices.len());
+        let mut sel: isize = -1;
+        for (i, d) in devices.iter().enumerate() {
+            let tag = match d.status {
+                ConnectionStatus::Connected => "[Connected]",
+                ConnectionStatus::Connecting => "[Connecting]",
+                ConnectionStatus::Listening => "[Ready]",
+                ConnectionStatus::Cooldown => "[Cooldown]",
+                ConnectionStatus::Disconnected => "[Offline]",
+            };
+            lines.push(format!("{tag} {}", d.name));
+            ms.list_device_ids.push(d.id.clone());
+            if ms.selected_device_id.as_deref() == Some(d.id.as_str()) {
+                sel = i as isize;
             }
-            if sel_idx >= 0 {
-                let _ = SendMessageW(ctx.ctrl_list, LB_SETCURSEL, WPARAM(sel_idx as usize), LPARAM(0));
-            }
+        }
+        (ms.selected_device_id.clone(), ms.list_device_ids.clone(), lines, sel)
+    };
+    let _ = list_ids;
 
-            // Selected device panel
-            if let Some(sel_id) = ctx.selected_device_id.as_ref() {
-                let dev = devices.iter().find(|d| &d.id == sel_id);
-                let cfg = cfg_devices.get(sel_id).cloned().unwrap_or_default();
-                let backend_idx = match cfg.backend {
-                    BackendKind::WindowsNative => 0usize,
-                    BackendKind::WinUsbDongle => 1usize,
-                };
-                let _ = SendMessageW(ctx.ctrl_combo_backend, CB_SETCURSEL, WPARAM(backend_idx), LPARAM(0));
+    unsafe {
+        let _ = SendMessageW(ctx.ctrl_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        for line in &list_lines {
+            let lw = wide(line);
+            let _ = SendMessageW(ctx.ctrl_list, LB_ADDSTRING, WPARAM(0), LPARAM(lw.as_ptr() as isize));
+        }
+        if sel_idx >= 0 {
+            let _ = SendMessageW(ctx.ctrl_list, LB_SETCURSEL, WPARAM(sel_idx as usize), LPARAM(0));
+        }
 
-                let codec_idx = PreferredCodec::ALL
-                    .iter()
-                    .position(|c| *c == cfg.preferred_codec)
-                    .unwrap_or(0);
-                let _ = SendMessageW(ctx.ctrl_combo_codec, CB_SETCURSEL, WPARAM(codec_idx), LPARAM(0));
+        // Selected device panel
+        if let Some(sel_id) = selected_id.as_ref() {
+            let dev = devices.iter().find(|d| &d.id == sel_id);
+            let cfg = cfg_devices.get(sel_id).cloned().unwrap_or_default();
+            let backend_idx = match cfg.backend {
+                BackendKind::WindowsNative => 0usize,
+                BackendKind::WinUsbDongle => 1usize,
+            };
+            let _ = SendMessageW(ctx.ctrl_combo_backend, CB_SETCURSEL, WPARAM(backend_idx), LPARAM(0));
 
-                let _ = SendMessageW(
-                    ctx.ctrl_chk_incoming,
-                    BM_SETCHECK,
-                    WPARAM(if cfg.allow_incoming { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                    LPARAM(0),
-                );
-                let _ = SendMessageW(
-                    ctx.ctrl_chk_autoconn,
-                    BM_SETCHECK,
-                    WPARAM(if cfg.auto_connect { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                    LPARAM(0),
-                );
-                let _ = SendMessageW(
-                    ctx.ctrl_chk_hfp,
-                    BM_SETCHECK,
-                    WPARAM(if cfg.mic_passthrough_hfp { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                    LPARAM(0),
-                );
-
-                if let Some(d) = dev {
-                    let codec_note = if cfg.backend == BackendKind::WindowsNative {
-                        "SBC (Native Stack)"
-                    } else {
-                        d.active_codec.as_str()
-                    };
-                    set_ctrl_text(
-                        ctx.ctrl_lbl_dev_status,
-                        &format!("{} - {}", d.status.label(), codec_note),
-                    );
-                    set_ctrl_text(ctx.ctrl_lbl_hfp_status, &format!("HFP: {}", d.hfp_status));
-                }
-            } else {
-                set_ctrl_text(ctx.ctrl_lbl_dev_status, "Pair your phone in Windows Bluetooth settings");
-                set_ctrl_text(ctx.ctrl_lbl_hfp_status, &format!("HFP: {hfp_global}"));
-            }
-
-            // Now Playing
-            if now_playing.has_session {
-                let t = if now_playing.title.is_empty() {
-                    "Unknown Track"
-                } else {
-                    now_playing.title.as_str()
-                };
-                let mut artist_line = now_playing.artist.clone();
-                if !now_playing.album.is_empty() {
-                    if !artist_line.is_empty() {
-                        artist_line.push_str(" - ");
-                    }
-                    artist_line.push_str(&now_playing.album);
-                }
-                if artist_line.is_empty() {
-                    artist_line = String::from("Unknown Artist");
-                }
-                set_ctrl_text(ctx.ctrl_lbl_track, t);
-                set_ctrl_text(ctx.ctrl_lbl_artist, &artist_line);
-                set_ctrl_text(ctx.ctrl_lbl_media_src, &now_playing.source_label);
-                set_ctrl_text(
-                    ctx.ctrl_btn_playpause,
-                    if now_playing.is_playing { "Pause" } else { "Play" },
-                );
-            } else {
-                set_ctrl_text(ctx.ctrl_lbl_track, "No active media");
-                set_ctrl_text(ctx.ctrl_lbl_artist, "Play music on your connected phone");
-                set_ctrl_text(ctx.ctrl_lbl_media_src, "SMTC / AVRCP Offline Relay");
-                set_ctrl_text(ctx.ctrl_btn_playpause, "Play / Pause");
-            }
+            let codec_idx = PreferredCodec::ALL
+                .iter()
+                .position(|c| *c == cfg.preferred_codec)
+                .unwrap_or(0);
+            let _ = SendMessageW(ctx.ctrl_combo_codec, CB_SETCURSEL, WPARAM(codec_idx), LPARAM(0));
 
             let _ = SendMessageW(
-                ctx.ctrl_chk_autostart,
+                ctx.ctrl_chk_incoming,
                 BM_SETCHECK,
-                WPARAM(if boot_enabled { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
+                WPARAM(if cfg.allow_incoming { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
                 LPARAM(0),
             );
-            set_ctrl_text(ctx.ctrl_lbl_dongle, &dongle.description);
-            set_ctrl_text(ctx.ctrl_lbl_banner, &format!("Status: {banner}"));
+            let _ = SendMessageW(
+                ctx.ctrl_chk_autoconn,
+                BM_SETCHECK,
+                WPARAM(if cfg.auto_connect { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
+                LPARAM(0),
+            );
+            let _ = SendMessageW(
+                ctx.ctrl_chk_hfp,
+                BM_SETCHECK,
+                WPARAM(if cfg.mic_passthrough_hfp { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
+                LPARAM(0),
+            );
 
-            let _ = InvalidateRect(hwnd, None, true);
+            if let Some(d) = dev {
+                let codec_note = if cfg.backend == BackendKind::WindowsNative {
+                    "SBC (Native Stack)"
+                } else {
+                    d.active_codec.as_str()
+                };
+                set_ctrl_text(
+                    ctx.ctrl_lbl_dev_status,
+                    &format!("{} - {}", d.status.label(), codec_note),
+                );
+                set_ctrl_text(ctx.ctrl_lbl_hfp_status, &format!("HFP: {}", d.hfp_status));
+            }
+        } else {
+            set_ctrl_text(ctx.ctrl_lbl_dev_status, "Pair your phone in Windows Bluetooth settings");
+            set_ctrl_text(ctx.ctrl_lbl_hfp_status, &format!("HFP: {hfp_global}"));
         }
-    });
+
+        // Now Playing
+        if now_playing.has_session {
+            let t = if now_playing.title.is_empty() {
+                "Unknown Track"
+            } else {
+                now_playing.title.as_str()
+            };
+            let mut artist_line = now_playing.artist.clone();
+            if !now_playing.album.is_empty() {
+                if !artist_line.is_empty() {
+                    artist_line.push_str(" - ");
+                }
+                artist_line.push_str(&now_playing.album);
+            }
+            if artist_line.is_empty() {
+                artist_line = String::from("Unknown Artist");
+            }
+            set_ctrl_text(ctx.ctrl_lbl_track, t);
+            set_ctrl_text(ctx.ctrl_lbl_artist, &artist_line);
+            set_ctrl_text(ctx.ctrl_lbl_media_src, &now_playing.source_label);
+            set_ctrl_text(
+                ctx.ctrl_btn_playpause,
+                if now_playing.is_playing { "Pause" } else { "Play" },
+            );
+        } else {
+            set_ctrl_text(ctx.ctrl_lbl_track, "No active media");
+            set_ctrl_text(ctx.ctrl_lbl_artist, "Play music on your connected phone");
+            set_ctrl_text(ctx.ctrl_lbl_media_src, "SMTC / AVRCP Offline Relay");
+            set_ctrl_text(ctx.ctrl_btn_playpause, "Play / Pause");
+        }
+
+        let _ = SendMessageW(
+            ctx.ctrl_chk_autostart,
+            BM_SETCHECK,
+            WPARAM(if boot_enabled { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
+            LPARAM(0),
+        );
+        set_ctrl_text(ctx.ctrl_lbl_dongle, &dongle.description);
+        set_ctrl_text(ctx.ctrl_lbl_banner, &format!("Status: {banner}"));
+
+        let _ = InvalidateRect(hwnd, None, true);
+    }
 }
 
 fn save_selected_device_change<F: FnOnce(&mut crate::config::DeviceConfig)>(
     ctx: &UiContext,
     f: F,
 ) -> Option<(String, BackendKind, crate::config::DeviceConfig)> {
-    let sel_id = ctx.selected_device_id.as_ref()?.clone();
+    let sel_id = ctx.mut_state.borrow().selected_device_id.clone()?;
     let mut g = ctx.state.lock().unwrap();
     let dev_cfg = g.config.devices.entry(sel_id.clone()).or_default();
     f(dev_cfg);
@@ -614,17 +647,10 @@ unsafe extern "system" fn wnd_proc(
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
             } else if ev == WM_RBUTTONUP {
-                let ids = UI_CTX.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|ctx| show_tray_menu(hwnd, &ctx.state))
-                        .unwrap_or_default()
-                });
-                UI_CTX.with(|c| {
-                    if let Some(ctx) = c.borrow_mut().as_mut() {
-                        ctx.tray_device_ids = ids;
-                    }
-                });
+                if let Some(ctx) = get_ui_ctx() {
+                    let ids = show_tray_menu(hwnd, &ctx.state);
+                    ctx.mut_state.borrow_mut().tray_device_ids = ids;
+                }
             }
             LRESULT(0)
         }
@@ -633,9 +659,7 @@ unsafe extern "system" fn wnd_proc(
             SetTextColor(hdc, COLORREF(0x00000000));
             SetBkColor(hdc, COLORREF(0x00FFFFFF));
             SetBkMode(hdc, TRANSPARENT);
-            let brush = UI_CTX
-                .with(|c| c.borrow().as_ref().map(|x| x.white_brush))
-                .unwrap_or_default();
+            let brush = get_ui_ctx().map(|x| x.white_brush).unwrap_or_default();
             LRESULT(brush.0 as isize)
         }
         WM_PAINT => {
@@ -644,9 +668,7 @@ unsafe extern "system" fn wnd_proc(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
 
-            UI_CTX.with(|c| {
-                let opt = c.borrow();
-                let Some(ctx) = opt.as_ref() else { return };
+            if let Some(ctx) = get_ui_ctx() {
                 let _ = FillRect(hdc, &rc, ctx.white_brush);
 
                 // Clean 1px monochrome dividers (no gradients)
@@ -711,7 +733,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = LineTo(hdc, 532, 392);
                 let _ = SelectObject(hdc, old_pen);
                 let _ = SelectObject(hdc, old_brush);
-            });
+            }
 
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -720,22 +742,29 @@ unsafe extern "system" fn wnd_proc(
             let id = (wparam.0 & 0xFFFF) as usize;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
-            UI_CTX.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let Some(ctx) = opt.as_mut() else { return };
-
+            if let Some(ctx) = get_ui_ctx() {
+                let tray_device_ids = ctx.mut_state.borrow().tray_device_ids.clone();
                 match id {
                     x if x == ID_DEV_LIST as usize && code == LBN_SELCHANGE => {
                         let sel = SendMessageW(ctx.ctrl_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as isize;
-                        if sel >= 0 && (sel as usize) < ctx.list_device_ids.len() {
-                            ctx.selected_device_id = Some(ctx.list_device_ids[sel as usize].clone());
+                        let picked = {
+                            let ms = ctx.mut_state.borrow();
+                            if sel >= 0 && (sel as usize) < ms.list_device_ids.len() {
+                                Some(ms.list_device_ids[sel as usize].clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(did) = picked {
+                            ctx.mut_state.borrow_mut().selected_device_id = Some(did.clone());
                             let mut g = ctx.state.lock().unwrap();
-                            g.config.last_selected_device_id = ctx.selected_device_id.clone();
+                            g.config.last_selected_device_id = Some(did);
                             let _ = g.config.save();
                         }
                     }
                     x if x == ID_BTN_CONNECT as usize => {
-                        if let Some(sel_id) = ctx.selected_device_id.clone() {
+                        let selected = ctx.mut_state.borrow().selected_device_id.clone();
+                        if let Some(sel_id) = selected {
                             let cfg = ctx
                                 .state
                                 .lock()
@@ -771,28 +800,28 @@ unsafe extern "system" fn wnd_proc(
                         } else {
                             BackendKind::WindowsNative
                         };
-                        let _ = save_selected_device_change(ctx, |d| d.backend = backend);
+                        let _ = save_selected_device_change(&ctx, |d| d.backend = backend);
                         let _ = ctx.native_tx.send(NativeCommand::RefreshPolicies);
                     }
                     x if x == ID_COMBO_CODEC as usize && code == CBN_SELCHANGE => {
                         let idx = SendMessageW(ctx.ctrl_combo_codec, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
                         if let Some(&codec) = PreferredCodec::ALL.get(idx) {
-                            let _ = save_selected_device_change(ctx, |d| d.preferred_codec = codec);
+                            let _ = save_selected_device_change(&ctx, |d| d.preferred_codec = codec);
                         }
                     }
                     x if x == ID_CHK_INCOMING as usize => {
                         let checked = SendMessageW(ctx.ctrl_chk_incoming, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
-                        let _ = save_selected_device_change(ctx, |d| d.allow_incoming = checked);
+                        let _ = save_selected_device_change(&ctx, |d| d.allow_incoming = checked);
                         let _ = ctx.native_tx.send(NativeCommand::RefreshPolicies);
                     }
                     x if x == ID_CHK_AUTOCONN as usize => {
                         let checked = SendMessageW(ctx.ctrl_chk_autoconn, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
-                        let _ = save_selected_device_change(ctx, |d| d.auto_connect = checked);
+                        let _ = save_selected_device_change(&ctx, |d| d.auto_connect = checked);
                         let _ = ctx.native_tx.send(NativeCommand::RefreshPolicies);
                     }
                     x if x == ID_CHK_HFP as usize => {
                         let checked = SendMessageW(ctx.ctrl_chk_hfp, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
-                        if let Some((did, _, _)) = save_selected_device_change(ctx, |d| d.mic_passthrough_hfp = checked) {
+                        if let Some((did, _, _)) = save_selected_device_change(&ctx, |d| d.mic_passthrough_hfp = checked) {
                             let (cid, is_conn) = {
                                 let g = ctx.state.lock().unwrap();
                                 g.devices
@@ -843,8 +872,8 @@ unsafe extern "system" fn wnd_proc(
                         remove_tray_icon(hwnd);
                         let _ = DestroyWindow(hwnd);
                     }
-                    x if x >= CMD_DEVICE_BASE && x < CMD_DEVICE_BASE + ctx.tray_device_ids.len() => {
-                        let did = ctx.tray_device_ids[x - CMD_DEVICE_BASE].clone();
+                    x if x >= CMD_DEVICE_BASE && x < CMD_DEVICE_BASE + tray_device_ids.len() => {
+                        let did = tray_device_ids[x - CMD_DEVICE_BASE].clone();
                         let (is_conn, cfg) = {
                             let g = ctx.state.lock().unwrap();
                             let c = g
@@ -870,7 +899,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     _ => {}
                 }
-            });
+            }
 
             refresh_ui(hwnd);
             LRESULT(0)
@@ -882,14 +911,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             remove_tray_icon(hwnd);
             UI_CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().take() {
-                    let _ = DeleteObject(ctx.white_brush);
-                    let _ = DeleteObject(ctx.panel_brush);
-                    let _ = DeleteObject(ctx.border_pen);
-                    let _ = DeleteObject(ctx.black_pen);
-                    let _ = DeleteObject(ctx.font_regular);
-                    let _ = DeleteObject(ctx.font_bold);
-                }
+                c.borrow_mut().take();
             });
             PostQuitMessage(0);
             LRESULT(0)
