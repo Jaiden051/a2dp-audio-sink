@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, HSTRING};
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice};
 use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher, DeviceWatcherStatus};
-use windows::Foundation::{IClosable, TypedEventHandler};
+use windows::Foundation::{EventRegistrationToken, IClosable, TypedEventHandler};
 use windows::Media::Audio::{
     AudioPlaybackConnection, AudioPlaybackConnectionOpenResultStatus, AudioPlaybackConnectionState,
 };
@@ -42,11 +42,17 @@ pub fn is_bt_device_connected(id: &str) -> bool {
     false
 }
 
+struct ManagedConn {
+    conn: AudioPlaybackConnection,
+    token: EventRegistrationToken,
+    generation: u64,
+}
+
 #[derive(Debug)]
 enum InternalEvent {
     AddedOrUpdated(String),
     Removed(String),
-    StateChanged(String, AudioPlaybackConnectionState),
+    StateChanged(String, u64, AudioPlaybackConnectionState),
     Cmd(NativeCommand),
     ReconcileTick,
 }
@@ -91,12 +97,11 @@ fn worker_loop(
         })
         .ok();
 
-    // Periodic tick (1.5s) to expire Quick Disconnect cooldowns AND reconcile true BT state + audio signal
     let int_tx_tick = int_tx.clone();
     std::thread::Builder::new()
         .name("native-a2dp-tick".into())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_millis(2000));
             if int_tx_tick.send(InternalEvent::ReconcileTick).is_err() {
                 break;
             }
@@ -159,11 +164,10 @@ fn worker_loop(
         }
     };
 
-    // Keep AudioPlaybackConnection instances alive here; dropping closes the stream.
-    let mut active_conns: HashMap<String, AudioPlaybackConnection> = HashMap::new();
+    let mut active_conns: HashMap<String, ManagedConn> = HashMap::new();
     let mut cooldowns: HashMap<String, Instant> = HashMap::new();
     let mut opened_by_app: HashSet<String> = HashSet::new();
-    let mut auto_rehandshook: HashSet<String> = HashSet::new();
+    let mut next_gen: u64 = 1;
 
     while let Ok(ev) = int_rx.recv() {
         match ev {
@@ -174,16 +178,15 @@ fn worker_loop(
                     &mut active_conns,
                     &mut cooldowns,
                     &mut opened_by_app,
-                    &mut auto_rehandshook,
+                    &mut next_gen,
                     &int_tx,
                     &hfp_tx,
                 );
             }
             InternalEvent::Removed(id) => {
                 opened_by_app.remove(&id);
-                auto_rehandshook.remove(&id);
-                if let Some(conn) = active_conns.remove(&id) {
-                    close_conn(&conn);
+                if let Some(mc) = active_conns.remove(&id) {
+                    close_managed(mc);
                 }
                 let mut g = state.lock().unwrap();
                 if let Some(dev) = g.devices.get_mut(&id) {
@@ -193,22 +196,25 @@ fn worker_loop(
                 }
                 notify_ui(&state);
             }
-            InternalEvent::StateChanged(id, new_state) => {
+            InternalEvent::StateChanged(id, gen, new_state) => {
+                // Ignore stale events from closed/replaced AudioPlaybackConnection instances
+                if active_conns.get(&id).map(|m| m.generation) != Some(gen) {
+                    continue;
+                }
                 if cooldowns.contains_key(&id) {
                     continue;
                 }
                 let bt_connected = is_bt_device_connected(&id);
                 match new_state {
                     AudioPlaybackConnectionState::Opened if bt_connected => {
-                        let needs_open = !opened_by_app.contains(&id);
-                        if needs_open {
+                        if !opened_by_app.contains(&id) {
                             connect_device(
                                 &id,
                                 false,
                                 &state,
                                 &mut active_conns,
                                 &mut opened_by_app,
-                                &mut auto_rehandshook,
+                                &mut next_gen,
                                 &int_tx,
                                 &hfp_tx,
                             );
@@ -222,17 +228,17 @@ fn worker_loop(
                                     .get(&id)
                                     .map(|c| c.mic_passthrough_hfp)
                                     .unwrap_or(false);
-                                let mut connected_name = None;
+                                let mut dev_info = None;
                                 if let Some(dev) = g.devices.get_mut(&id) {
                                     dev.status = ConnectionStatus::Connected;
                                     dev.active_codec = String::from("SBC (Native)");
-                                    connected_name = Some(dev.name.clone());
+                                    dev_info = Some((dev.name.clone(), dev.mac_address.clone()));
                                     if mic_hfp {
                                         sync_hfp = Some((id.clone(), dev.container_id.clone(), true));
                                     }
                                 }
-                                if let Some(n) = connected_name {
-                                    ensure_a2dp_capture_unmuted_and_full_volume(&n);
+                                if let Some((n, m)) = dev_info {
+                                    ensure_a2dp_capture_unmuted_and_full_volume(&n, &m);
                                     ensure_a2dp_render_session_unmuted(&n);
                                     g.status_banner = format!("Connected to {n}");
                                 }
@@ -249,7 +255,6 @@ fn worker_loop(
                     }
                     _ => {
                         opened_by_app.remove(&id);
-                        auto_rehandshook.remove(&id);
                         let mut sync_hfp = None;
                         {
                             let mut g = state.lock().unwrap();
@@ -296,7 +301,7 @@ fn worker_loop(
                     &state,
                     &mut active_conns,
                     &mut opened_by_app,
-                    &mut auto_rehandshook,
+                    &mut next_gen,
                     &int_tx,
                     &hfp_tx,
                 );
@@ -309,7 +314,7 @@ fn worker_loop(
                     &state,
                     &mut active_conns,
                     &mut opened_by_app,
-                    &mut auto_rehandshook,
+                    &mut next_gen,
                     &int_tx,
                     &hfp_tx,
                 );
@@ -321,7 +326,6 @@ fn worker_loop(
                     &mut active_conns,
                     &mut cooldowns,
                     &mut opened_by_app,
-                    &mut auto_rehandshook,
                     &hfp_tx,
                 );
             }
@@ -334,7 +338,6 @@ fn worker_loop(
                         &mut active_conns,
                         &mut cooldowns,
                         &mut opened_by_app,
-                        &mut auto_rehandshook,
                         &hfp_tx,
                     );
                 }
@@ -355,7 +358,7 @@ fn worker_loop(
                         &mut active_conns,
                         &cooldowns,
                         &mut opened_by_app,
-                        &mut auto_rehandshook,
+                        &mut next_gen,
                         &int_tx,
                         &hfp_tx,
                     );
@@ -377,7 +380,7 @@ fn worker_loop(
                         &mut active_conns,
                         &cooldowns,
                         &mut opened_by_app,
-                        &mut auto_rehandshook,
+                        &mut next_gen,
                         &int_tx,
                         &hfp_tx,
                     );
@@ -388,7 +391,7 @@ fn worker_loop(
                     &mut active_conns,
                     &cooldowns,
                     &mut opened_by_app,
-                    &mut auto_rehandshook,
+                    &mut next_gen,
                     &int_tx,
                     &hfp_tx,
                 );
@@ -405,8 +408,9 @@ fn worker_loop(
     }
 }
 
-fn close_conn(conn: &AudioPlaybackConnection) {
-    if let Ok(closable) = conn.cast::<IClosable>() {
+fn close_managed(mc: ManagedConn) {
+    let _ = mc.conn.RemoveStateChanged(mc.token);
+    if let Ok(closable) = mc.conn.cast::<IClosable>() {
         let _ = closable.Close();
     }
 }
@@ -463,10 +467,10 @@ fn query_device_metadata(id: &str) -> (String, String, String, bool) {
 fn handle_device_seen(
     id: &str,
     state: &AppStateHandle,
-    active_conns: &mut HashMap<String, AudioPlaybackConnection>,
+    active_conns: &mut HashMap<String, ManagedConn>,
     cooldowns: &mut HashMap<String, Instant>,
     opened_by_app: &mut HashSet<String>,
-    auto_rehandshook: &mut HashSet<String>,
+    next_gen: &mut u64,
     int_tx: &Sender<InternalEvent>,
     hfp_tx: &Sender<HfpCommand>,
 ) {
@@ -521,7 +525,7 @@ fn handle_device_seen(
         active_conns,
         cooldowns,
         opened_by_app,
-        auto_rehandshook,
+        next_gen,
         int_tx,
         hfp_tx,
     );
@@ -530,7 +534,8 @@ fn handle_device_seen(
 
 fn ensure_listening_conn(
     id: &str,
-    active_conns: &mut HashMap<String, AudioPlaybackConnection>,
+    active_conns: &mut HashMap<String, ManagedConn>,
+    next_gen: &mut u64,
     int_tx: &Sender<InternalEvent>,
 ) -> Result<(), String> {
     if active_conns.contains_key(id) {
@@ -540,25 +545,37 @@ fn ensure_listening_conn(
     let conn = AudioPlaybackConnection::TryCreateFromId(&hid)
         .map_err(|e| format!("TryCreateFromId failed: {e}"))?;
 
+    let gen = *next_gen;
+    *next_gen = next_gen.wrapping_add(1).max(1);
+
     let id_evt = id.to_string();
     let tx_evt = int_tx.clone();
-    let _ = conn.StateChanged(&TypedEventHandler::new(
-        move |sender: &Option<AudioPlaybackConnection>, _| {
-            if let Some(c) = sender {
-                if let Ok(st) = c.State() {
-                    let _ = tx_evt.send(InternalEvent::StateChanged(id_evt.clone(), st));
+    let token = conn
+        .StateChanged(&TypedEventHandler::new(
+            move |sender: &Option<AudioPlaybackConnection>, _| {
+                if let Some(c) = sender {
+                    if let Ok(st) = c.State() {
+                        let _ = tx_evt.send(InternalEvent::StateChanged(id_evt.clone(), gen, st));
+                    }
                 }
-            }
-            Ok(())
-        },
-    ));
+                Ok(())
+            },
+        ))
+        .unwrap_or_default();
 
     conn.StartAsync()
         .map_err(|e| format!("StartAsync failed: {e}"))?
         .get()
         .map_err(|e| format!("StartAsync get failed: {e}"))?;
 
-    active_conns.insert(id.to_string(), conn);
+    active_conns.insert(
+        id.to_string(),
+        ManagedConn {
+            conn,
+            token,
+            generation: gen,
+        },
+    );
     Ok(())
 }
 
@@ -566,10 +583,10 @@ fn ensure_listening_conn(
 fn apply_policy_for_device(
     id: &str,
     state: &AppStateHandle,
-    active_conns: &mut HashMap<String, AudioPlaybackConnection>,
+    active_conns: &mut HashMap<String, ManagedConn>,
     cooldowns: &HashMap<String, Instant>,
     opened_by_app: &mut HashSet<String>,
-    auto_rehandshook: &mut HashSet<String>,
+    next_gen: &mut u64,
     int_tx: &Sender<InternalEvent>,
     hfp_tx: &Sender<HfpCommand>,
 ) {
@@ -587,9 +604,8 @@ fn apply_policy_for_device(
 
     if backend != BackendKind::WindowsNative {
         opened_by_app.remove(id);
-        auto_rehandshook.remove(id);
-        if let Some(conn) = active_conns.remove(id) {
-            close_conn(&conn);
+        if let Some(mc) = active_conns.remove(id) {
+            close_managed(mc);
         }
         return;
     }
@@ -604,15 +620,14 @@ fn apply_policy_for_device(
                 state,
                 active_conns,
                 opened_by_app,
-                auto_rehandshook,
+                next_gen,
                 int_tx,
                 hfp_tx,
             );
         }
     } else if allow_incoming {
         opened_by_app.remove(id);
-        auto_rehandshook.remove(id);
-        if ensure_listening_conn(id, active_conns, int_tx).is_ok() {
+        if ensure_listening_conn(id, active_conns, next_gen, int_tx).is_ok() {
             let mut g = state.lock().unwrap();
             if let Some(dev) = g.devices.get_mut(id) {
                 dev.status = ConnectionStatus::Listening;
@@ -621,9 +636,8 @@ fn apply_policy_for_device(
         }
     } else {
         opened_by_app.remove(id);
-        auto_rehandshook.remove(id);
-        if let Some(conn) = active_conns.remove(id) {
-            close_conn(&conn);
+        if let Some(mc) = active_conns.remove(id) {
+            close_managed(mc);
         }
         let mut g = state.lock().unwrap();
         if let Some(dev) = g.devices.get_mut(id) {
@@ -638,9 +652,9 @@ fn connect_device(
     id: &str,
     force_reset: bool,
     state: &AppStateHandle,
-    active_conns: &mut HashMap<String, AudioPlaybackConnection>,
+    active_conns: &mut HashMap<String, ManagedConn>,
     opened_by_app: &mut HashSet<String>,
-    auto_rehandshook: &mut HashSet<String>,
+    next_gen: &mut u64,
     int_tx: &Sender<InternalEvent>,
     hfp_tx: &Sender<HfpCommand>,
 ) {
@@ -659,13 +673,13 @@ fn connect_device(
 
     if force_reset {
         opened_by_app.remove(id);
-        if let Some(conn) = active_conns.remove(id) {
-            close_conn(&conn);
+        if let Some(mc) = active_conns.remove(id) {
+            close_managed(mc);
             std::thread::sleep(Duration::from_millis(400));
         }
     }
 
-    if let Err(err) = ensure_listening_conn(id, active_conns, int_tx) {
+    if let Err(err) = ensure_listening_conn(id, active_conns, next_gen, int_tx) {
         let mut g = state.lock().unwrap();
         if let Some(dev) = g.devices.get_mut(id) {
             dev.status = ConnectionStatus::Disconnected;
@@ -676,48 +690,24 @@ fn connect_device(
         return;
     }
 
-    let open_res = if let Some(conn) = active_conns.get(id) {
-        conn.OpenAsync().and_then(|op| op.get())
+    let open_res = if let Some(mc) = active_conns.get(id) {
+        mc.conn.OpenAsync().and_then(|op| op.get())
     } else {
         return;
     };
 
-    let dev_name = {
+    let (dev_name, dev_mac) = {
         let g = state.lock().unwrap();
         g.devices
             .get(id)
-            .map(|d| d.name.clone())
+            .map(|d| (d.name.clone(), d.mac_address.clone()))
             .unwrap_or_default()
     };
 
-    let mut open_succeeded = matches!(
+    let open_succeeded = matches!(
         &open_res,
         Ok(res) if res.Status() == Ok(AudioPlaybackConnectionOpenResultStatus::Success)
     );
-
-    // Windows 11 silent-first-connection mitigation: if OpenAsync succeeded but the A2DP capture
-    // endpoint isn't active or has zero signal after settling, perform ONE clean re-handshake.
-    if open_succeeded && !force_reset && !auto_rehandshook.contains(id) {
-        ensure_a2dp_capture_unmuted_and_full_volume(&dev_name);
-        ensure_a2dp_render_session_unmuted(&dev_name);
-        std::thread::sleep(Duration::from_millis(850));
-        let endpoint_ready = matches!(read_a2dp_capture_peak(&dev_name), Some((true, pk)) if pk > 0.0001);
-        if !endpoint_ready {
-            auto_rehandshook.insert(id.to_string());
-            if let Some(conn) = active_conns.remove(id) {
-                close_conn(&conn);
-                std::thread::sleep(Duration::from_millis(350));
-            }
-            if ensure_listening_conn(id, active_conns, int_tx).is_ok() {
-                if let Some(conn) = active_conns.get(id) {
-                    if let Ok(r2) = conn.OpenAsync().and_then(|op| op.get()) {
-                        open_succeeded =
-                            r2.Status() == Ok(AudioPlaybackConnectionOpenResultStatus::Success);
-                    }
-                }
-            }
-        }
-    }
 
     let bt_connected = is_bt_device_connected(id);
     let mut hfp_sync = None;
@@ -738,10 +728,12 @@ fn connect_device(
 
         if open_succeeded && bt_connected {
             opened_by_app.insert(id.to_string());
-            ensure_a2dp_capture_unmuted_and_full_volume(&dev_name);
+            ensure_a2dp_capture_unmuted_and_full_volume(&dev_name, &dev_mac);
             ensure_a2dp_render_session_unmuted(&dev_name);
-            let peak_active =
-                matches!(read_a2dp_capture_peak(&dev_name), Some((true, pk)) if pk > 0.0001);
+            let peak_active = matches!(
+                read_a2dp_capture_peak(&dev_name, &dev_mac),
+                Some((true, pk)) if pk > 0.0001
+            );
 
             let mut connected_name = None;
             if let Some(dev) = g.devices.get_mut(id) {
@@ -804,16 +796,14 @@ fn connect_device(
 fn disconnect_device(
     id: &str,
     state: &AppStateHandle,
-    active_conns: &mut HashMap<String, AudioPlaybackConnection>,
+    active_conns: &mut HashMap<String, ManagedConn>,
     cooldowns: &mut HashMap<String, Instant>,
     opened_by_app: &mut HashSet<String>,
-    auto_rehandshook: &mut HashSet<String>,
     hfp_tx: &Sender<HfpCommand>,
 ) {
     opened_by_app.remove(id);
-    auto_rehandshook.remove(id);
-    if let Some(conn) = active_conns.remove(id) {
-        close_conn(&conn);
+    if let Some(mc) = active_conns.remove(id) {
+        close_managed(mc);
     }
     cooldowns.insert(id.to_string(), Instant::now() + Duration::from_secs(4));
 
@@ -839,14 +829,14 @@ fn disconnect_device(
 #[allow(clippy::too_many_arguments)]
 fn reconcile_all_devices(
     state: &AppStateHandle,
-    active_conns: &mut HashMap<String, AudioPlaybackConnection>,
+    active_conns: &mut HashMap<String, ManagedConn>,
     cooldowns: &HashMap<String, Instant>,
     opened_by_app: &mut HashSet<String>,
-    auto_rehandshook: &mut HashSet<String>,
+    next_gen: &mut u64,
     int_tx: &Sender<InternalEvent>,
     hfp_tx: &Sender<HfpCommand>,
 ) {
-    let snapshot: Vec<(String, String, BackendKind, bool, ConnectionStatus, bool)> = {
+    let snapshot: Vec<(String, String, String, BackendKind, bool, ConnectionStatus, bool)> = {
         let g = state.lock().unwrap();
         g.devices
             .values()
@@ -855,6 +845,7 @@ fn reconcile_all_devices(
                 Some((
                     d.id.clone(),
                     d.name.clone(),
+                    d.mac_address.clone(),
                     cfg.backend,
                     cfg.allow_incoming,
                     d.status,
@@ -865,26 +856,25 @@ fn reconcile_all_devices(
     };
 
     let mut changed = false;
-    for (id, name, backend, allow_incoming, cur_status, cur_sig) in snapshot {
+    for (id, name, mac, backend, allow_incoming, cur_status, cur_sig) in snapshot {
         if backend != BackendKind::WindowsNative || cooldowns.contains_key(&id) {
             continue;
         }
         let bt_conn = is_bt_device_connected(&id);
         let apc_open = active_conns
             .get(&id)
-            .and_then(|c| c.State().ok())
+            .and_then(|mc| mc.conn.State().ok())
             .map(|s| s == AudioPlaybackConnectionState::Opened)
             .unwrap_or(false);
 
         if bt_conn && allow_incoming && (!apc_open || !opened_by_app.contains(&id)) {
-            // Phone connected passively -> actively call OpenAsync() so Windows routes audio!
             connect_device(
                 &id,
                 false,
                 state,
                 active_conns,
                 opened_by_app,
-                auto_rehandshook,
+                next_gen,
                 int_tx,
                 hfp_tx,
             );
@@ -900,12 +890,15 @@ fn reconcile_all_devices(
         };
 
         let target_sig = if target_status == ConnectionStatus::Connected {
-            ensure_a2dp_capture_unmuted_and_full_volume(&name);
-            matches!(read_a2dp_capture_peak(&name), Some((true, pk)) if pk > 0.0001)
+            ensure_a2dp_capture_unmuted_and_full_volume(&name, &mac);
+            ensure_a2dp_render_session_unmuted(&name);
+            matches!(
+                read_a2dp_capture_peak(&name, &mac),
+                Some((true, pk)) if pk > 0.0001
+            )
         } else {
             if !bt_conn {
                 opened_by_app.remove(&id);
-                auto_rehandshook.remove(&id);
             }
             false
         };
