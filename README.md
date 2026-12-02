@@ -1,3 +1,5 @@
+ts is all vibecoded btw
+
 # A2DP Audio Sink for Windows
 
 <p align="center">
