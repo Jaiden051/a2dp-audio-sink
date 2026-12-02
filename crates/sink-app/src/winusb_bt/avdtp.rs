@@ -128,7 +128,19 @@ impl AvdtpSession {
                         self.sample_rate = 44100;
                     }
                 }
+                if let Some(sr) = parse_sample_rate_from_caps(&pdu[4..], self.active_codec) {
+                    self.sample_rate = sr;
+                }
                 Some(vec![(txn_label << 4) | 0x02, 0x03])
+            }
+            // AVDTP_RECONFIGURE (0x05)
+            0x05 => {
+                if pdu.len() >= 3 {
+                    if let Some(sr) = parse_sample_rate_from_caps(&pdu[3..], self.active_codec) {
+                        self.sample_rate = sr;
+                    }
+                }
+                Some(vec![(txn_label << 4) | 0x02, 0x05])
             }
             // AVDTP_OPEN (0x06), AVDTP_START (0x07), AVDTP_CLOSE (0x08), AVDTP_SUSPEND (0x09)
             0x06 => Some(vec![(txn_label << 4) | 0x02, 0x06]),
@@ -136,13 +148,69 @@ impl AvdtpSession {
                 self.streaming = true;
                 Some(vec![(txn_label << 4) | 0x02, 0x07])
             }
-            0x08 | 0x09 => {
+            0x08 | 0x09 | 0x0A => {
                 self.streaming = false;
                 Some(vec![(txn_label << 4) | 0x02, sig_id])
             }
+            // AVDTP_DELAYREPORT (0x0D)
+            0x0D => Some(vec![(txn_label << 4) | 0x02, 0x0D]),
             _ => Some(vec![(txn_label << 4) | 0x03, sig_id, 0x19]), // NOT_SUPPORTED_COMMAND
         }
     }
+}
+
+fn parse_sample_rate_from_caps(caps: &[u8], active: NegotiatedCodec) -> Option<u32> {
+    let mut pos = 0usize;
+    while pos + 2 <= caps.len() {
+        let cat = caps[pos];
+        let len = caps[pos + 1] as usize;
+        pos += 2;
+        if pos + len > caps.len() {
+            break;
+        }
+        let info = &caps[pos..pos + len];
+        pos += len;
+        if cat != 0x07 || info.len() < 2 {
+            continue;
+        }
+        let codec_type = info[1];
+        match (active, codec_type) {
+            (NegotiatedCodec::Sbc, 0x00) if info.len() >= 6 => {
+                let f = info[2];
+                return if f & 0x10 != 0 {
+                    Some(48000)
+                } else if f & 0x20 != 0 {
+                    Some(44100)
+                } else if f & 0x40 != 0 {
+                    Some(32000)
+                } else if f & 0x80 != 0 {
+                    Some(16000)
+                } else {
+                    None
+                };
+            }
+            (NegotiatedCodec::Aac, 0x02) if info.len() >= 6 => {
+                return if info[4] & 0x80 != 0 {
+                    Some(48000)
+                } else if info[3] & 0x01 != 0 {
+                    Some(44100)
+                } else {
+                    None
+                };
+            }
+            (NegotiatedCodec::Aptx | NegotiatedCodec::AptxHd, 0xFF) if info.len() >= 9 => {
+                return if info[8] & 0x10 != 0 {
+                    Some(48000)
+                } else if info[8] & 0x20 != 0 {
+                    Some(44100)
+                } else {
+                    None
+                };
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Strip standard 12-byte RTP header (+ CSRC / extension if present) from AVDTP media packet.
@@ -194,5 +262,84 @@ mod tests {
             s.advertised_seids(),
             vec![SEID_APTX_HD, SEID_APTX, SEID_AAC, SEID_SBC]
         );
+    }
+
+    #[test]
+    fn avdtp_parses_sample_rate_and_accepts_delay_report_and_abort() {
+        let mut s = AvdtpSession::new(PreferredCodec::AutoBest);
+        // SetConfiguration SEID_SBC with 48kHz (0x10)
+        let cfg_sbc = [
+            0x10,
+            0x03,
+            SEID_SBC << 2,
+            0x04,
+            0x01,
+            0x00,
+            0x07,
+            0x06,
+            0x00,
+            0x00,
+            0x11,
+            0xFF,
+            0x02,
+            0x35,
+        ];
+        let rsp = s.handle_signaling(&cfg_sbc).expect("sbc cfg");
+        assert_eq!(rsp[0] & 0x03, 0x02);
+        assert_eq!(s.sample_rate, 48000);
+
+        // SetConfiguration SEID_AAC with 48kHz (info[4] & 0x80)
+        let cfg_aac = [
+            0x20,
+            0x03,
+            SEID_AAC << 2,
+            0x04,
+            0x07,
+            0x08,
+            0x00,
+            0x02,
+            0x80,
+            0x00,
+            0x88,
+            0x84,
+            0xE2,
+            0x00,
+        ];
+        let _ = s.handle_signaling(&cfg_aac);
+        assert_eq!(s.sample_rate, 48000);
+
+        // SetConfiguration SEID_APTX_HD with 44.1kHz (info[8] & 0x20)
+        let cfg_aptx = [
+            0x30,
+            0x03,
+            SEID_APTX_HD << 2,
+            0x04,
+            0x07,
+            0x0D,
+            0x00,
+            0xFF,
+            0xD7,
+            0x00,
+            0x00,
+            0x00,
+            0x24,
+            0x00,
+            0x22,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let _ = s.handle_signaling(&cfg_aptx);
+        assert_eq!(s.sample_rate, 44100);
+
+        // Start then DelayReport then Abort
+        let _ = s.handle_signaling(&[0x40, 0x07]);
+        assert!(s.streaming);
+        let dr = s.handle_signaling(&[0x50, 0x0D, 0x04, 0x00, 0x10]).expect("delayreport");
+        assert_eq!(dr, vec![0x52, 0x0D]);
+        let ab = s.handle_signaling(&[0x60, 0x0A, 0x04]).expect("abort");
+        assert_eq!(ab, vec![0x62, 0x0A]);
+        assert!(!s.streaming);
     }
 }

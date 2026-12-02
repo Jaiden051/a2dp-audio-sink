@@ -233,8 +233,13 @@ fn media_loop(
                         });
                         if let Ok(upd) = smtc.DisplayUpdater() {
                             let _ = upd.SetType(MediaPlaybackType::Music);
+                            let display_title = if title.is_empty() {
+                                "Bluetooth Phone (WinUSB)"
+                            } else {
+                                title.as_str()
+                            };
                             if let Ok(mp) = upd.MusicProperties() {
-                                let _ = mp.SetTitle(&HSTRING::from(title.as_str()));
+                                let _ = mp.SetTitle(&HSTRING::from(display_title));
                                 let _ = mp.SetArtist(&HSTRING::from(artist.as_str()));
                                 let _ = mp.SetAlbumTitle(&HSTRING::from(album.as_str()));
                             }

@@ -9,6 +9,7 @@ mod media_smtc;
 mod native_a2dp;
 mod tray;
 mod ui;
+mod volume_sync;
 mod winusb_bt;
 
 use config::AppConfig;
@@ -47,6 +48,10 @@ fn run_self_test() -> i32 {
     println!("OK: HFP status: {}", hfp::probe_hfp_status());
     let dongle = winusb_bt::dongle::scan_winusb_dongle();
     println!("OK: WinUSB scan: {} (detected={})", dongle.description, dongle.detected);
+    println!(
+        "OK: System volume (AVRCP): {:?}",
+        volume_sync::get_system_volume_avrcp()
+    );
     println!("OK: Start-on-boot enabled: {}", autostart::is_start_on_boot_enabled());
     for line in native_a2dp::probe_paired_a2dp_devices() {
         println!("OK: Paired A2DP: {line}");

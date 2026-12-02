@@ -70,6 +70,7 @@ pub struct DeviceConfig {
     pub allow_incoming: bool,
     pub auto_connect: bool,
     pub mic_passthrough_hfp: bool,
+    pub sync_volume: bool,
 }
 
 impl Default for DeviceConfig {
@@ -83,6 +84,7 @@ impl Default for DeviceConfig {
             allow_incoming: true,
             auto_connect: false,
             mic_passthrough_hfp: false,
+            sync_volume: true,
         }
     }
 }
@@ -173,9 +175,11 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.start_on_boot = true;
         let dev = cfg.get_or_insert_device("dev-1", "Pixel Phone", "AA:BB:CC:DD:EE:FF");
+        assert!(dev.sync_volume);
         dev.backend = BackendKind::WinUsbDongle;
         dev.preferred_codec = PreferredCodec::AptxHd;
         dev.mic_passthrough_hfp = true;
+        dev.sync_volume = false;
 
         cfg.save_to(&path).expect("save");
         let loaded = AppConfig::load_from(&path);
@@ -186,6 +190,7 @@ mod tests {
         assert_eq!(d.preferred_codec, PreferredCodec::AptxHd);
         assert!(d.mic_passthrough_hfp);
         assert!(d.allow_incoming);
+        assert!(!d.sync_volume);
 
         let _ = fs::remove_dir_all(&dir);
     }

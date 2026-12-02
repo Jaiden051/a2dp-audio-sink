@@ -57,6 +57,9 @@ const ID_LBL_DONGLE: i32 = 118;
 const ID_LBL_BANNER: i32 = 119;
 const ID_BTN_HIDE: i32 = 120;
 const ID_BTN_RESTART_AUDIO: i32 = 121;
+const ID_CHK_SYNC_VOL: i32 = 122;
+const ID_BTN_RESCAN_DONGLE: i32 = 123;
+const ID_BTN_WINUSB_LISTEN: i32 = 124;
 
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
@@ -95,6 +98,7 @@ struct UiContext {
     ctrl_chk_incoming: HWND,
     ctrl_chk_autoconn: HWND,
     ctrl_chk_hfp: HWND,
+    ctrl_chk_sync_vol: HWND,
     ctrl_lbl_dev_status: HWND,
     ctrl_lbl_hfp_status: HWND,
     ctrl_lbl_track: HWND,
@@ -230,7 +234,7 @@ pub fn run_ui_loop(
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             560,
-            565,
+            600,
             None,
             None,
             HINSTANCE(hmod.0),
@@ -379,21 +383,34 @@ pub fn run_ui_loop(
             ID_CHK_HFP,
             font_regular,
         );
-        let ctrl_lbl_hfp_status = make_child(hwnd, "STATIC", "HFP: Off", 0, 0, 268, 192, 264, 34, ID_LBL_HFP_STATUS, font_regular);
+        let ctrl_chk_sync_vol = make_child(
+            hwnd,
+            "BUTTON",
+            "Sync PC & Phone Volume (AVRCP)",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+            0,
+            268,
+            190,
+            264,
+            22,
+            ID_CHK_SYNC_VOL,
+            font_regular,
+        );
+        let ctrl_lbl_hfp_status = make_child(hwnd, "STATIC", "HFP: Off", 0, 0, 268, 216, 264, 30, ID_LBL_HFP_STATUS, font_regular);
 
-        // Now Playing section (x=16..532, y=242..386)
-        let _ = make_child(hwnd, "STATIC", "Now Playing (Windows SMTC / AVRCP)", 0, 0, 16, 246, 300, 20, 0, font_bold);
-        // Album art box painted manually at (24, 274, 84x84)
-        let ctrl_lbl_track = make_child(hwnd, "STATIC", "No active media", 0, 0, 122, 274, 400, 20, ID_LBL_TRACK, font_bold);
-        let ctrl_lbl_artist = make_child(hwnd, "STATIC", "Connect your phone to relay track info", 0, 0, 122, 296, 400, 18, ID_LBL_ARTIST, font_regular);
-        let ctrl_lbl_media_src = make_child(hwnd, "STATIC", "Offline Metadata", 0, 0, 122, 316, 400, 18, ID_LBL_MEDIA_SRC, font_regular);
+        // Now Playing section (x=16..532, y=256..398)
+        let _ = make_child(hwnd, "STATIC", "Now Playing (Windows SMTC / AVRCP)", 0, 0, 16, 256, 320, 20, 0, font_bold);
+        // Album art box painted manually at (26, 290, 76x76)
+        let ctrl_lbl_track = make_child(hwnd, "STATIC", "No active media", 0, 0, 122, 286, 400, 20, ID_LBL_TRACK, font_bold);
+        let ctrl_lbl_artist = make_child(hwnd, "STATIC", "Connect your phone to relay track info", 0, 0, 122, 308, 400, 18, ID_LBL_ARTIST, font_regular);
+        let ctrl_lbl_media_src = make_child(hwnd, "STATIC", "Offline Metadata", 0, 0, 122, 328, 400, 18, ID_LBL_MEDIA_SRC, font_regular);
 
-        let _ = make_child(hwnd, "BUTTON", "|< Prev", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 122, 342, 85, 26, ID_BTN_PREV, font_regular);
-        let ctrl_btn_playpause = make_child(hwnd, "BUTTON", "Play / Pause", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 213, 342, 105, 26, ID_BTN_PLAYPAUSE, font_bold);
-        let _ = make_child(hwnd, "BUTTON", "Next >|", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 324, 342, 85, 26, ID_BTN_NEXT, font_regular);
+        let _ = make_child(hwnd, "BUTTON", "|< Prev", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 122, 354, 85, 26, ID_BTN_PREV, font_regular);
+        let ctrl_btn_playpause = make_child(hwnd, "BUTTON", "Play / Pause", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 213, 354, 105, 26, ID_BTN_PLAYPAUSE, font_bold);
+        let _ = make_child(hwnd, "BUTTON", "Next >|", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 324, 354, 85, 26, ID_BTN_NEXT, font_regular);
 
         // System / Bottom bar
-        let _ = make_child(hwnd, "STATIC", "System & Codec Hardware", 0, 0, 16, 398, 250, 20, 0, font_bold);
+        let _ = make_child(hwnd, "STATIC", "System & Codec Hardware", 0, 0, 16, 414, 250, 20, 0, font_bold);
         let ctrl_chk_autostart = make_child(
             hwnd,
             "BUTTON",
@@ -401,15 +418,41 @@ pub fn run_ui_loop(
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             0,
             16,
-            422,
-            200,
+            438,
+            195,
             22,
             ID_CHK_AUTOSTART,
             font_regular,
         );
-        let ctrl_lbl_dongle = make_child(hwnd, "STATIC", "Dongle: scanning...", 0, 0, 16, 448, 516, 20, ID_LBL_DONGLE, font_regular);
-        let ctrl_lbl_banner = make_child(hwnd, "STATIC", "Status: Ready", 0, 0, 16, 472, 395, 36, ID_LBL_BANNER, font_regular);
-        let _ = make_child(hwnd, "BUTTON", "Hide to Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 422, 476, 110, 28, ID_BTN_HIDE, font_regular);
+        let _ = make_child(
+            hwnd,
+            "BUTTON",
+            "Rescan",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            0,
+            224,
+            436,
+            85,
+            26,
+            ID_BTN_RESCAN_DONGLE,
+            font_regular,
+        );
+        let _ = make_child(
+            hwnd,
+            "BUTTON",
+            "Pair / Listen",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            0,
+            315,
+            436,
+            115,
+            26,
+            ID_BTN_WINUSB_LISTEN,
+            font_regular,
+        );
+        let ctrl_lbl_dongle = make_child(hwnd, "STATIC", "Dongle: scanning...", 0, 0, 16, 468, 516, 20, ID_LBL_DONGLE, font_regular);
+        let ctrl_lbl_banner = make_child(hwnd, "STATIC", "Status: Ready", 0, 0, 16, 492, 395, 42, ID_LBL_BANNER, font_regular);
+        let _ = make_child(hwnd, "BUTTON", "Hide to Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 422, 498, 110, 28, ID_BTN_HIDE, font_regular);
 
         let selected_device_id = state.lock().unwrap().config.last_selected_device_id.clone();
         UI_CTX.with(|c| {
@@ -438,6 +481,7 @@ pub fn run_ui_loop(
                 ctrl_chk_incoming,
                 ctrl_chk_autoconn,
                 ctrl_chk_hfp,
+                ctrl_chk_sync_vol,
                 ctrl_lbl_dev_status,
                 ctrl_lbl_hfp_status,
                 ctrl_lbl_track,
@@ -560,6 +604,12 @@ fn refresh_ui(hwnd: HWND) {
                 WPARAM(if cfg.mic_passthrough_hfp { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
                 LPARAM(0),
             );
+            let _ = SendMessageW(
+                ctx.ctrl_chk_sync_vol,
+                BM_SETCHECK,
+                WPARAM(if cfg.sync_volume { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
+                LPARAM(0),
+            );
 
             if let Some(d) = dev {
                 let codec_note = if cfg.backend == BackendKind::WindowsNative {
@@ -587,6 +637,12 @@ fn refresh_ui(hwnd: HWND) {
             set_ctrl_text(ctx.ctrl_lbl_hfp_status, &format!("HFP: {hfp_global}"));
         }
 
+        let selected_backend = selected_id
+            .as_ref()
+            .and_then(|id| cfg_devices.get(id))
+            .map(|c| c.backend)
+            .unwrap_or(BackendKind::WindowsNative);
+
         // Now Playing
         if now_playing.has_session {
             let t = if now_playing.title.is_empty() {
@@ -604,17 +660,39 @@ fn refresh_ui(hwnd: HWND) {
             if artist_line.is_empty() {
                 artist_line = String::from("Unknown Artist");
             }
+            let src_line = if let Some(pct) = dongle.synced_volume_pct {
+                format!("{} | Vol: {pct}%", now_playing.source_label)
+            } else {
+                now_playing.source_label.clone()
+            };
             set_ctrl_text(ctx.ctrl_lbl_track, t);
             set_ctrl_text(ctx.ctrl_lbl_artist, &artist_line);
-            set_ctrl_text(ctx.ctrl_lbl_media_src, &now_playing.source_label);
+            set_ctrl_text(ctx.ctrl_lbl_media_src, &src_line);
             set_ctrl_text(
                 ctx.ctrl_btn_playpause,
                 if now_playing.is_playing { "Pause" } else { "Play" },
             );
         } else {
-            set_ctrl_text(ctx.ctrl_lbl_track, "No active media");
-            set_ctrl_text(ctx.ctrl_lbl_artist, "Play music on your connected phone");
-            set_ctrl_text(ctx.ctrl_lbl_media_src, "SMTC / AVRCP Offline Relay");
+            if selected_backend == BackendKind::WindowsNative {
+                set_ctrl_text(ctx.ctrl_lbl_track, "No active Windows media session");
+                set_ctrl_text(
+                    ctx.ctrl_lbl_artist,
+                    "Windows Native BT is audio-only (no AVRCP controls)",
+                );
+                set_ctrl_text(
+                    ctx.ctrl_lbl_media_src,
+                    "Switch Backend to WinUSB dongle for AVRCP & volume sync",
+                );
+            } else {
+                let src_line = if let Some(pct) = dongle.synced_volume_pct {
+                    format!("WinUSB AVRCP Offline Relay | Vol: {pct}%")
+                } else {
+                    String::from("WinUSB AVRCP Offline Relay")
+                };
+                set_ctrl_text(ctx.ctrl_lbl_track, "No active media");
+                set_ctrl_text(ctx.ctrl_lbl_artist, "Waiting for phone media (WinUSB AVRCP)");
+                set_ctrl_text(ctx.ctrl_lbl_media_src, &src_line);
+            }
             set_ctrl_text(ctx.ctrl_btn_playpause, "Play / Pause");
         }
 
@@ -699,11 +777,11 @@ unsafe extern "system" fn wnd_proc(
                 let old_brush = SelectObject(hdc, ctx.panel_brush);
 
                 // Now Playing flat container
-                let _ = Rectangle(hdc, 16, 266, 532, 384);
-                // Album art frame (76x76 at x=26, y=278)
+                let _ = Rectangle(hdc, 16, 278, 532, 398);
+                // Album art frame (76x76 at x=26, y=290)
                 let _ = SelectObject(hdc, ctx.black_pen);
                 let _ = SelectObject(hdc, ctx.white_brush);
-                let _ = Rectangle(hdc, 26, 278, 102, 354);
+                let _ = Rectangle(hdc, 26, 290, 102, 366);
 
                 let art = ctx.state.lock().unwrap().now_playing.art_bgra.clone();
                 if let Some((w, h, pixels)) = art {
@@ -722,7 +800,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = StretchDIBits(
                         hdc,
                         27,
-                        279,
+                        291,
                         74,
                         74,
                         0,
@@ -740,20 +818,20 @@ unsafe extern "system" fn wnd_proc(
                     let note_pen = CreatePen(PS_SOLID, 3, COLORREF(0x00000000));
                     let _ = SelectObject(hdc, note_pen);
                     let _ = SelectObject(hdc, black_brush);
-                    let _ = MoveToEx(hdc, 54, 330, None);
-                    let _ = LineTo(hdc, 54, 298);
-                    let _ = LineTo(hdc, 78, 293);
-                    let _ = LineTo(hdc, 78, 325);
-                    let _ = Ellipse(hdc, 42, 324, 57, 336);
-                    let _ = Ellipse(hdc, 66, 319, 81, 331);
+                    let _ = MoveToEx(hdc, 54, 342, None);
+                    let _ = LineTo(hdc, 54, 310);
+                    let _ = LineTo(hdc, 78, 305);
+                    let _ = LineTo(hdc, 78, 337);
+                    let _ = Ellipse(hdc, 42, 336, 57, 348);
+                    let _ = Ellipse(hdc, 66, 331, 81, 343);
                     let _ = DeleteObject(black_brush);
                     let _ = DeleteObject(note_pen);
                 }
 
                 // Bottom separator line
                 let _ = SelectObject(hdc, ctx.border_pen);
-                let _ = MoveToEx(hdc, 16, 392, None);
-                let _ = LineTo(hdc, 532, 392);
+                let _ = MoveToEx(hdc, 16, 406, None);
+                let _ = LineTo(hdc, 532, 406);
                 let _ = SelectObject(hdc, old_pen);
                 let _ = SelectObject(hdc, old_brush);
             }
@@ -806,6 +884,7 @@ unsafe extern "system" fn wnd_proc(
                                         device_id: sel_id,
                                         mac_address: cfg.mac_address,
                                         preferred_codec: cfg.preferred_codec,
+                                        sync_volume: cfg.sync_volume,
                                     });
                                 }
                             }
@@ -873,6 +952,24 @@ unsafe extern "system" fn wnd_proc(
                             });
                         }
                     }
+                    x if x == ID_CHK_SYNC_VOL as usize => {
+                        let checked = SendMessageW(ctx.ctrl_chk_sync_vol, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
+                        let _ = save_selected_device_change(&ctx, |d| d.sync_volume = checked);
+                        let _ = ctx.winusb_tx.send(WinUsbCommand::SetVolumeSync(checked));
+                    }
+                    x if x == ID_BTN_RESCAN_DONGLE as usize => {
+                        let _ = ctx.winusb_tx.send(WinUsbCommand::RescanDongle);
+                    }
+                    x if x == ID_BTN_WINUSB_LISTEN as usize => {
+                        let selected = ctx.mut_state.borrow().selected_device_id.clone();
+                        let cfg = selected
+                            .and_then(|id| ctx.state.lock().unwrap().config.devices.get(&id).cloned())
+                            .unwrap_or_default();
+                        let _ = ctx.winusb_tx.send(WinUsbCommand::Listen {
+                            preferred_codec: cfg.preferred_codec,
+                            sync_volume: cfg.sync_volume,
+                        });
+                    }
                     x if x == ID_BTN_PLAYPAUSE as usize || x == CMD_MEDIA_PLAY_PAUSE => {
                         let _ = ctx.media_tx.send(MediaCommand::PlayPause);
                     }
@@ -929,6 +1026,7 @@ unsafe extern "system" fn wnd_proc(
                                 device_id: did,
                                 mac_address: cfg.mac_address,
                                 preferred_codec: cfg.preferred_codec,
+                                sync_volume: cfg.sync_volume,
                             });
                         } else {
                             let _ = ctx.native_tx.send(NativeCommand::Connect(did));

@@ -31,13 +31,21 @@ A lightweight, fast Windows system tray utility written in Rust that turns your 
 3. Run `a2dp-audio-sink-setup.exe` and launch **A2DP Audio Sink** from the Start Menu or Desktop.
 4. Select your phone in the tray menu or control window and click **Connect** (or connect directly from your phone's Bluetooth menu while the app is running).
 
-## Optional: Using a 2nd USB Dongle for aptX HD / aptX / AAC
+## Optional: Using a 2nd USB Dongle for aptX HD / aptX / AAC, AVRCP Media Keys & Volume Sync
 
-Because Microsoft's inbox kernel driver (`BthA2dp.sys`) only implements SBC for the A2DP Sink role, high-bitrate sink codecs require bypassing the Windows Bluetooth stack on a dedicated **second** USB Bluetooth adapter (leaving your PC's built-in Bluetooth free for mice, keyboards, and controllers):
+Windows' built-in Bluetooth A2DP Sink driver (`BthA2dp.sys`) is restricted by Microsoft to **SBC** only and does not expose AVRCP track metadata or playback keys (`Play/Pause/Next/Previous`) for incoming phone streams.
 
+Plug in a dedicated **second** USB Bluetooth Classic adapter (leaving your built-in Bluetooth adapter untouched for mice, keyboards, and headphones) and bind it to WinUSB to unlock the app's full custom Bluetooth audio stack:
+
+- **Codecs**: Per-device **aptX HD (24-bit)**, **aptX**, **AAC-LC**, or **SBC** routed to your default Windows audio output via WASAPI.
+- **AVRCP 1.6 Media Controls & Now Playing**: Displays live track Title, Artist, and Album (offline only) and publishes a native Windows SMTC session so hardware keyboard media keys and UI controls work seamlessly.
+- **Bidirectional Absolute Volume Sync**: Keeps your PC master volume and your phone's Bluetooth volume synchronized in both directions (`Sync PC & Phone Volume (AVRCP)`).
+
+### Setup Steps
 1. Plug in a secondary USB Bluetooth Classic adapter.
-2. Open [Zadig](https://zadig.akeo.ie/), enable **Options → List All Devices**, select the secondary USB Bluetooth dongle, and replace its driver with **WinUSB**.
-3. In **A2DP Audio Sink**, select your phone, set **Backend** to **WinUSB 2nd Dongle (Custom Stack)**, and pick your preferred codec (`Auto (Best Available)`, `aptX HD`, `aptX`, `AAC-LC`, or `SBC`).
+2. Open [Zadig](https://zadig.akeo.ie/), enable **Options → List All Devices**, select the **secondary** USB Bluetooth dongle (never your PC's primary Wi-Fi/BT card unless you intend to dedicate it), and replace its driver with **WinUSB**.
+3. Click **Rescan** in **A2DP Audio Sink**, confirm the bottom status reads `WinUSB Ready: ...`, click **Pair / Listen**, and pair/connect to **A2DP Audio Sink** from your phone's Bluetooth settings.
+4. Once paired, select the phone in **A2DP Audio Sink**, set **Backend** to **WinUSB 2nd Dongle (Custom Stack)**, pick your preferred codec (`Auto (Best Available)`, `aptX HD`, `aptX`, `AAC-LC`, or `SBC`), and click **Connect**.
 
 ## Optional: Microphone Passthrough for Phone Calls (HFP)
 

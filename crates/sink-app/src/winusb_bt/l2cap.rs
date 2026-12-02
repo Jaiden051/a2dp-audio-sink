@@ -31,6 +31,14 @@ pub struct L2capChannel {
     pub remote_cid: u16,
     pub psm: u16,
     pub kind: ChannelKind,
+    pub configured_local: bool,
+    pub configured_remote: bool,
+}
+
+impl L2capChannel {
+    pub fn is_ready(&self) -> bool {
+        self.remote_cid != 0 && self.configured_local && self.configured_remote
+    }
 }
 
 pub struct L2capMux {
@@ -74,6 +82,12 @@ impl L2capMux {
         out
     }
 
+    pub fn is_channel_ready(&self, kind: ChannelKind) -> bool {
+        self.channels
+            .values()
+            .any(|c| c.kind == kind && c.is_ready())
+    }
+
     pub fn build_connect_req(&mut self, psm: u16, kind: ChannelKind) -> (u16, Vec<u8>) {
         let local_cid = self.alloc_cid();
         let id = self.next_id();
@@ -84,6 +98,8 @@ impl L2capMux {
                 remote_cid: 0,
                 psm,
                 kind,
+                configured_local: false,
+                configured_remote: false,
             },
         );
         let mut sig = Vec::with_capacity(8);
@@ -138,6 +154,8 @@ impl L2capMux {
                             remote_cid: scid,
                             psm,
                             kind,
+                            configured_local: false,
+                            configured_remote: false,
                         },
                     );
                     let mut rsp = vec![L2CAP_CONN_RSP, id, 8, 0];
@@ -173,16 +191,26 @@ impl L2capMux {
                 }
                 L2CAP_CONF_REQ if body.len() >= 4 => {
                     let dcid = u16::from_le_bytes([body[0], body[1]]);
-                    let scid = self
-                        .channels
-                        .get(&dcid)
-                        .map(|c| c.remote_cid)
-                        .unwrap_or(0);
+                    let scid = if let Some(ch) = self.channels.get_mut(&dcid) {
+                        ch.configured_remote = true;
+                        ch.remote_cid
+                    } else {
+                        0
+                    };
                     let mut rsp = vec![L2CAP_CONF_RSP, id, 6, 0];
                     rsp.extend_from_slice(&scid.to_le_bytes());
                     rsp.extend_from_slice(&0u16.to_le_bytes()); // flags
                     rsp.extend_from_slice(&0u16.to_le_bytes()); // result = Success
                     out.push(Self::wrap_pdu(CID_SIGNALING, &rsp));
+                }
+                L2CAP_CONF_RSP if body.len() >= 6 => {
+                    let scid = u16::from_le_bytes([body[0], body[1]]);
+                    let result = u16::from_le_bytes([body[4], body[5]]);
+                    if result == 0 {
+                        if let Some(ch) = self.channels.get_mut(&scid) {
+                            ch.configured_local = true;
+                        }
+                    }
                 }
                 L2CAP_DISCONN_REQ if body.len() >= 4 => {
                     let dcid = u16::from_le_bytes([body[0], body[1]]);
@@ -213,5 +241,98 @@ impl L2capMux {
             }
         }
         out
+    }
+}
+
+/// Reassembles HCI ACL IN packets (which may be fragmented across multiple USB bulk IN transfers
+/// via PB=0x02 Start and PB=0x01 Continuation) into complete L2CAP PDUs `(handle, cid, payload)`.
+#[derive(Debug, Default)]
+pub struct AclReassembler {
+    in_flight: HashMap<u16, (u16, usize, Vec<u8>)>,
+}
+
+impl AclReassembler {
+    pub fn push_hci_acl_packet(&mut self, pkt: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
+        if pkt.len() < 4 {
+            return None;
+        }
+        let handle_flags = u16::from_le_bytes([pkt[0], pkt[1]]);
+        let handle = handle_flags & 0x0FFF;
+        let pb = (handle_flags >> 12) & 0x03;
+        let acl_len = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
+        let frag_end = (4 + acl_len).min(pkt.len());
+        let frag = &pkt[4..frag_end];
+
+        match pb {
+            // Start of L2CAP PDU (PB = 0b10 / 0b00)
+            0x02 | 0x00 => {
+                if frag.len() < 4 {
+                    return None;
+                }
+                let l2_len = u16::from_le_bytes([frag[0], frag[1]]) as usize;
+                let cid = u16::from_le_bytes([frag[2], frag[3]]);
+                let data = &frag[4..];
+                if data.len() >= l2_len {
+                    self.in_flight.remove(&handle);
+                    return Some((handle, cid, data[..l2_len].to_vec()));
+                }
+                let mut buf = Vec::with_capacity(l2_len);
+                buf.extend_from_slice(data);
+                self.in_flight.insert(handle, (cid, l2_len, buf));
+                None
+            }
+            // Continuation fragment (PB = 0b01)
+            0x01 => {
+                let complete = if let Some((_cid, expected_len, buf)) = self.in_flight.get_mut(&handle)
+                {
+                    let need = expected_len.saturating_sub(buf.len());
+                    let take = need.min(frag.len());
+                    buf.extend_from_slice(&frag[..take]);
+                    buf.len() >= *expected_len
+                } else {
+                    false
+                };
+                if complete {
+                    if let Some((cid, expected_len, mut buf)) = self.in_flight.remove(&handle) {
+                        buf.truncate(expected_len);
+                        return Some((handle, cid, buf));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_reassembler_joins_start_and_continuation_fragments() {
+        let mut r = AclReassembler::default();
+        // L2CAP payload = [1..=10], cid = 0x0041
+        let handle = 0x0012u16;
+        let cid = 0x0041u16;
+
+        // First fragment: 4B HCI header + 4B L2CAP header (len=10, cid=0x0041) + 4B data
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&(handle | (0x02 << 12)).to_le_bytes());
+        f1.extend_from_slice(&8u16.to_le_bytes());
+        f1.extend_from_slice(&10u16.to_le_bytes());
+        f1.extend_from_slice(&cid.to_le_bytes());
+        f1.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(r.push_hci_acl_packet(&f1).is_none());
+
+        // Second fragment: 4B HCI header (PB=0x01) + 6B data
+        let mut f2 = Vec::new();
+        f2.extend_from_slice(&(handle | (0x01 << 12)).to_le_bytes());
+        f2.extend_from_slice(&6u16.to_le_bytes());
+        f2.extend_from_slice(&[5, 6, 7, 8, 9, 10]);
+        let done = r.push_hci_acl_packet(&f2).expect("reassembled");
+        assert_eq!(done.0, handle);
+        assert_eq!(done.1, cid);
+        assert_eq!(done.2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 }

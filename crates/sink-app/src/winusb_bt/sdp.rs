@@ -1,5 +1,6 @@
-/// Minimal Bluetooth SDP responder advertising A2DP Audio Sink (0x110B)
-/// and AVRCP Controller (0x110E) for the WinUSB 2nd-dongle backend.
+/// Minimal Bluetooth SDP responder advertising A2DP Audio Sink (0x110B),
+/// AVRCP Controller (0x110E/0x110F), and AVRCP Target Category 2 (0x110C)
+/// for the WinUSB 2nd-dongle backend.
 
 pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
     if pdu.len() < 5 {
@@ -7,19 +8,25 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
     }
     let pdu_id = pdu[0];
     let txn_id = &pdu[1..3];
+    let body_params = &pdu[5..];
 
     match pdu_id {
         // SDP_ServiceSearchRequest (0x02)
         0x02 => {
-            let handles: &[u32] = if contains_uuid16(pdu, 0x110B) || contains_uuid16(pdu, 0x110D) {
-                &[0x0001_0001]
-            } else if contains_uuid16(pdu, 0x110E) || contains_uuid16(pdu, 0x110F) {
-                &[0x0001_0002]
-            } else if contains_uuid16(pdu, 0x0100) {
-                &[0x0001_0001, 0x0001_0002]
+            let mut handles: Vec<u32> = Vec::new();
+            if contains_uuid16(body_params, 0x0100) {
+                handles.extend_from_slice(&[0x0001_0001, 0x0001_0002, 0x0001_0003]);
             } else {
-                &[]
-            };
+                if contains_uuid16(body_params, 0x110B) || contains_uuid16(body_params, 0x110D) {
+                    handles.push(0x0001_0001);
+                }
+                if contains_uuid16(body_params, 0x110E) || contains_uuid16(body_params, 0x110F) {
+                    handles.push(0x0001_0002);
+                }
+                if contains_uuid16(body_params, 0x110C) {
+                    handles.push(0x0001_0003);
+                }
+            }
             let mut body = Vec::new();
             body.extend_from_slice(&(handles.len() as u16).to_be_bytes());
             body.extend_from_slice(&(handles.len() as u16).to_be_bytes());
@@ -31,12 +38,18 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
         }
         // SDP_ServiceSearchAttributeRequest (0x06)
         0x06 => {
+            // Search pattern sits before MaxAttributeByteCount; slice out just the DES pattern if valid
+            let pattern = extract_search_pattern(body_params);
             let mut attr_list = Vec::new();
-            if contains_uuid16(pdu, 0x110B) || contains_uuid16(pdu, 0x110D) || contains_uuid16(pdu, 0x0100) {
+            let all_l2cap = contains_uuid16(pattern, 0x0100);
+            if all_l2cap || contains_uuid16(pattern, 0x110B) || contains_uuid16(pattern, 0x110D) {
                 attr_list.extend_from_slice(&build_a2dp_sink_record());
             }
-            if contains_uuid16(pdu, 0x110E) || contains_uuid16(pdu, 0x110F) || contains_uuid16(pdu, 0x0100) {
+            if all_l2cap || contains_uuid16(pattern, 0x110E) || contains_uuid16(pattern, 0x110F) {
                 attr_list.extend_from_slice(&build_avrcp_ct_record());
+            }
+            if all_l2cap || contains_uuid16(pattern, 0x110C) {
+                attr_list.extend_from_slice(&build_avrcp_tg_record());
             }
             let seq = wrap_seq(&attr_list);
             let mut body = Vec::new();
@@ -48,10 +61,10 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
         // SDP_ServiceAttributeRequest (0x04)
         0x04 if pdu.len() >= 9 => {
             let handle = u32::from_be_bytes([pdu[5], pdu[6], pdu[7], pdu[8]]);
-            let rec = if handle == 0x0001_0002 {
-                build_avrcp_ct_record()
-            } else {
-                build_a2dp_sink_record()
+            let rec = match handle {
+                0x0001_0002 => build_avrcp_ct_record(),
+                0x0001_0003 => build_avrcp_tg_record(),
+                _ => build_a2dp_sink_record(),
             };
             let mut body = Vec::new();
             body.extend_from_slice(&(rec.len() as u16).to_be_bytes());
@@ -61,6 +74,19 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+fn extract_search_pattern(params: &[u8]) -> &[u8] {
+    if params.len() >= 2 && params[0] == 0x35 {
+        let end = (2 + params[1] as usize).min(params.len());
+        return &params[..end];
+    }
+    if params.len() >= 3 && params[0] == 0x36 {
+        let len = u16::from_be_bytes([params[1], params[2]]) as usize;
+        let end = (3 + len).min(params.len());
+        return &params[..end];
+    }
+    params
 }
 
 fn contains_uuid16(data: &[u8], uuid: u16) -> bool {
@@ -145,4 +171,71 @@ fn build_avrcp_ct_record() -> Vec<u8> {
     // SupportedFeatures (0x0311): Category 1 Player/Recorder
     attrs.extend_from_slice(&attr_u16(0x0311, 0x0001));
     wrap_seq(&attrs)
+}
+
+fn build_avrcp_tg_record() -> Vec<u8> {
+    let mut attrs = Vec::new();
+    attrs.extend_from_slice(&attr_u32(0x0000, 0x0001_0003));
+    // ServiceClassIDList: AV_RemoteControlTarget (0x110C)
+    attrs.extend_from_slice(&[0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x0C]);
+    // ProtocolDescriptorList: L2CAP(0x0100, PSM=0x0017), AVCTP(0x0017, v1.4=0x0104)
+    attrs.extend_from_slice(&[
+        0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17, 0x35, 0x06,
+        0x19, 0x00, 0x17, 0x09, 0x01, 0x04,
+    ]);
+    // BluetoothProfileDescriptorList: AVRCP (0x110E, v1.6=0x0106)
+    attrs.extend_from_slice(&[
+        0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x06,
+    ]);
+    // SupportedFeatures (0x0311): Category 2 Monitor/Amplifier (Absolute Volume)
+    attrs.extend_from_slice(&attr_u16(0x0311, 0x0002));
+    wrap_seq(&attrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdp_search_returns_all_three_handles_for_l2cap_and_avrcp_tg() {
+        // ServiceSearchRequest for L2CAP (0x0100)
+        let req_l2cap = [0x02, 0x00, 0x01, 0x00, 0x05, 0x35, 0x03, 0x19, 0x01, 0x00];
+        let rsp = handle_sdp_request(&req_l2cap).expect("l2cap rsp");
+        assert_eq!(rsp[0], 0x03);
+        // 3 handles -> Total=3, Current=3, then handles 00010001, 00010002, 00010003
+        assert_eq!(u16::from_be_bytes([rsp[5], rsp[6]]), 3);
+        assert!(rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x01]));
+        assert!(rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x02]));
+        assert!(rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
+
+        // ServiceSearchRequest specifically for AVRCP Target (0x110C)
+        let req_tg = [0x02, 0x00, 0x02, 0x00, 0x05, 0x35, 0x03, 0x19, 0x11, 0x0C];
+        let rsp_tg = handle_sdp_request(&req_tg).expect("tg rsp");
+        assert_eq!(u16::from_be_bytes([rsp_tg[5], rsp_tg[6]]), 1);
+        assert!(rsp_tg.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
+    }
+
+    #[test]
+    fn sdp_search_attribute_includes_avrcp_tg_category2() {
+        // ServiceSearchAttributeRequest for L2CAP (0x0100), MaxAttrByteCount=0xFFFF
+        let req = [
+            0x06, 0x00, 0x03, 0x00, 0x0B, 0x35, 0x03, 0x19, 0x01, 0x00, 0xFF, 0xFF, 0x35, 0x03,
+            0x09, 0x00, 0x00,
+        ];
+        let rsp = handle_sdp_request(&req).expect("attr rsp");
+        assert_eq!(rsp[0], 0x07);
+        assert!(rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
+        // Category 2 feature attribute: 0x0311 = 0x0002 -> [09, 03, 11, 09, 00, 02]
+        assert!(rsp
+            .windows(6)
+            .any(|w| w == [0x09, 0x03, 0x11, 0x09, 0x00, 0x02]));
+
+        // ServiceAttributeRequest directly for handle 0x00010003
+        let req_h3 = [0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x01, 0x00, 0x03, 0xFF, 0xFF];
+        let rsp_h3 = handle_sdp_request(&req_h3).expect("handle 3 rsp");
+        assert_eq!(rsp_h3[0], 0x05);
+        assert!(rsp_h3
+            .windows(6)
+            .any(|w| w == [0x09, 0x03, 0x11, 0x09, 0x00, 0x02]));
+    }
 }

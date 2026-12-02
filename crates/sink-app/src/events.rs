@@ -58,6 +58,7 @@ pub struct DongleInfo {
     pub detected: bool,
     pub description: String,
     pub active_codec: String,
+    pub synced_volume_pct: Option<u8>,
 }
 
 impl Default for DongleInfo {
@@ -66,6 +67,7 @@ impl Default for DongleInfo {
             detected: false,
             description: String::from("No WinUSB Bluetooth dongle detected"),
             active_codec: String::from("None"),
+            synced_volume_pct: None,
         }
     }
 }
@@ -203,7 +205,14 @@ pub enum WinUsbCommand {
         device_id: String,
         mac_address: String,
         preferred_codec: PreferredCodec,
+        sync_volume: bool,
     },
+    Listen {
+        preferred_codec: PreferredCodec,
+        sync_volume: bool,
+    },
+    RescanDongle,
+    SetVolumeSync(bool),
     DisconnectAll,
     SendAvrcpPassThrough(u8),
 }
