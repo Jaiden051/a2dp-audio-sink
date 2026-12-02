@@ -1,16 +1,24 @@
-/// Minimal Bluetooth Classic HCI packet builders and event parsers for USB HCI dongles.
+/// Bluetooth Classic HCI packet builders and event parsers for USB HCI dongles.
 
 pub const HCI_RESET: u16 = 0x0C03;
 pub const HCI_SET_EVENT_MASK: u16 = 0x0C01;
 pub const HCI_WRITE_LOCAL_NAME: u16 = 0x0C13;
 pub const HCI_WRITE_SCAN_ENABLE: u16 = 0x0C1A;
 pub const HCI_WRITE_CLASS_OF_DEVICE: u16 = 0x0C24;
+pub const HCI_WRITE_INQUIRY_MODE: u16 = 0x0C45;
+pub const HCI_WRITE_EXTENDED_INQUIRY_RESPONSE: u16 = 0x0C52;
 pub const HCI_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
+pub const HCI_WRITE_DEFAULT_LINK_POLICY_SETTINGS: u16 = 0x080F;
+pub const HCI_READ_BUFFER_SIZE: u16 = 0x1005;
+pub const HCI_READ_BD_ADDR: u16 = 0x1009;
 pub const HCI_CREATE_CONNECTION: u16 = 0x0405;
 pub const HCI_DISCONNECT: u16 = 0x0406;
 pub const HCI_ACCEPT_CONNECTION_REQ: u16 = 0x0409;
 pub const HCI_LINK_KEY_REQUEST_REPLY: u16 = 0x040B;
 pub const HCI_LINK_KEY_REQUEST_NEG_REPLY: u16 = 0x040C;
+pub const HCI_PIN_CODE_REQUEST_REPLY: u16 = 0x040D;
+pub const HCI_AUTHENTICATION_REQUESTED: u16 = 0x0411;
+pub const HCI_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
 pub const HCI_IO_CAPABILITY_REQUEST_REPLY: u16 = 0x042B;
 pub const HCI_USER_CONFIRMATION_REQUEST_REPLY: u16 = 0x042C;
 
@@ -60,6 +68,16 @@ pub fn build_link_key_reply(bd_addr_le: &[u8], key: &[u8; 16]) -> Vec<u8> {
     p
 }
 
+pub fn build_pin_code_reply(bd_addr_le: &[u8], pin: &str) -> Vec<u8> {
+    let bytes = pin.as_bytes();
+    let pin_len = bytes.len().min(16);
+    let mut p = vec![0u8; 23];
+    p[..6].copy_from_slice(&bd_addr_le[..6]);
+    p[6] = pin_len as u8;
+    p[7..7 + pin_len].copy_from_slice(&bytes[..pin_len]);
+    p
+}
+
 pub fn build_write_local_name(name: &str) -> Vec<u8> {
     let mut buf = vec![0u8; 248];
     let bytes = name.as_bytes();
@@ -71,6 +89,38 @@ pub fn build_write_local_name(name: &str) -> Vec<u8> {
 pub fn build_write_cod_audio_sink() -> Vec<u8> {
     // Class of Device: Audio/Video (0x04), Loudspeaker (0x14), Rendering + Audio service (0x240414)
     vec![0x14, 0x04, 0x24]
+}
+
+/// Build 241-byte Extended Inquiry Response (FEC_Required=0x00 + 240B EIR AD structs):
+/// - Complete Local Name (0x09)
+/// - Complete List of 16-bit Service Class UUIDs (0x03): 0x110B, 0x110D, 0x110E, 0x110C
+pub fn build_eir_audio_sink(name: &str) -> Vec<u8> {
+    let mut buf = vec![0u8; 241];
+    buf[0] = 0x00; // FEC_Required = 0
+    let mut pos = 1usize;
+
+    let name_bytes = name.as_bytes();
+    let n = name_bytes.len().min(200);
+    if n > 0 && pos + 2 + n <= 241 {
+        buf[pos] = (1 + n) as u8;
+        buf[pos + 1] = 0x09; // Complete Local Name
+        buf[pos + 2..pos + 2 + n].copy_from_slice(&name_bytes[..n]);
+        pos += 2 + n;
+    }
+
+    let uuids: [u16; 4] = [0x110B, 0x110D, 0x110E, 0x110C];
+    let uuid_ad_len = 1 + uuids.len() * 2;
+    if pos + 1 + uuid_ad_len <= 241 {
+        buf[pos] = uuid_ad_len as u8;
+        buf[pos + 1] = 0x03; // Complete 16-bit Service Class UUIDs
+        pos += 2;
+        for u in uuids {
+            buf[pos..pos + 2].copy_from_slice(&u.to_le_bytes());
+            pos += 2;
+        }
+    }
+
+    buf
 }
 
 pub fn build_create_connection(bd_addr_le: [u8; 6]) -> Vec<u8> {
@@ -105,5 +155,26 @@ mod tests {
         assert_eq!(reply.len(), 22);
         assert_eq!(&reply[..6], &bd);
         assert_eq!(&reply[6..], &key);
+    }
+
+    #[test]
+    fn eir_and_pin_reply_have_expected_lengths_and_fields() {
+        let eir = build_eir_audio_sink("A2DP Audio Sink");
+        assert_eq!(eir.len(), 241);
+        assert_eq!(eir[0], 0x00);
+        assert_eq!(eir[1], 16);
+        assert_eq!(eir[2], 0x09);
+        assert_eq!(&eir[3..18], b"A2DP Audio Sink");
+        assert_eq!(eir[18], 9);
+        assert_eq!(eir[19], 0x03);
+        assert_eq!(&eir[20..28], &[0x0B, 0x11, 0x0D, 0x11, 0x0E, 0x11, 0x0C, 0x11]);
+
+        let bd = parse_mac("FC:6E:83:3F:DA:01").expect("mac");
+        let pin = build_pin_code_reply(&bd, "0000");
+        assert_eq!(pin.len(), 23);
+        assert_eq!(&pin[..6], &bd);
+        assert_eq!(pin[6], 4);
+        assert_eq!(&pin[7..11], b"0000");
+        assert!(pin[11..].iter().all(|&b| b == 0));
     }
 }

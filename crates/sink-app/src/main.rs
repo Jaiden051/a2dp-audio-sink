@@ -64,6 +64,18 @@ fn run_self_test() -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--probe-winusb") {
+        match winusb_bt::probe_winusb_controller() {
+            Ok(msg) => {
+                println!("OK: WinUSB probe: {msg}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("FAIL: WinUSB probe: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--self-test") {
         std::process::exit(run_self_test());
     }

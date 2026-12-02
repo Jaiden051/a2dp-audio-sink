@@ -82,14 +82,21 @@ impl WasapiPlayer {
         }
 
         let mut offset = 0usize;
+        let mut wait_retries = 0u32;
         while offset < frames_in {
             unsafe {
                 let padding = self.audio_client.GetCurrentPadding().unwrap_or(0);
                 let avail = self.buffer_frames.saturating_sub(padding) as usize;
                 if avail == 0 {
+                    wait_retries += 1;
+                    if wait_retries >= 15 {
+                        // Drop frame rather than stalling WinUSB HCI/ACL loop if render endpoint hangs
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(4));
                     continue;
                 }
+                wait_retries = 0;
                 let to_write = avail.min(frames_in - offset);
                 if let Ok(buf_ptr) = self.render_client.GetBuffer(to_write as u32) {
                     let dst = std::slice::from_raw_parts_mut(

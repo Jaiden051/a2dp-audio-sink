@@ -866,15 +866,23 @@ unsafe extern "system" fn wnd_proc(
                     x if x == ID_BTN_CONNECT as usize => {
                         let selected = ctx.mut_state.borrow().selected_device_id.clone();
                         if let Some(sel_id) = selected {
-                            let cfg = ctx
-                                .state
-                                .lock()
-                                .unwrap()
-                                .config
-                                .devices
-                                .get(&sel_id)
-                                .cloned()
-                                .unwrap_or_default();
+                            let (mut cfg, auto_switch_winusb) = {
+                                let g = ctx.state.lock().unwrap();
+                                let cfg = g.config.devices.get(&sel_id).cloned().unwrap_or_default();
+                                let is_present =
+                                    g.devices.get(&sel_id).map(|d| d.is_present).unwrap_or(false);
+                                let should_auto = cfg.backend == BackendKind::WindowsNative
+                                    && g.dongle.detected
+                                    && !is_present;
+                                (cfg, should_auto)
+                            };
+                            if auto_switch_winusb {
+                                cfg.backend = BackendKind::WinUsbDongle;
+                                let mut g = ctx.state.lock().unwrap();
+                                let entry = g.config.devices.entry(sel_id.clone()).or_default();
+                                entry.backend = BackendKind::WinUsbDongle;
+                                let _ = g.config.save();
+                            }
                             match cfg.backend {
                                 BackendKind::WindowsNative => {
                                     let _ = ctx.native_tx.send(NativeCommand::Connect(sel_id));
@@ -1008,28 +1016,42 @@ unsafe extern "system" fn wnd_proc(
                     }
                     x if x >= CMD_DEVICE_BASE && x < CMD_DEVICE_BASE + tray_device_ids.len() => {
                         let did = tray_device_ids[x - CMD_DEVICE_BASE].clone();
-                        let (is_conn, cfg) = {
+                        let (is_conn, mut cfg, auto_switch_winusb) = {
                             let g = ctx.state.lock().unwrap();
                             let c = g
                                 .devices
                                 .get(&did)
                                 .map(|d| d.status == ConnectionStatus::Connected)
                                 .unwrap_or(false);
+                            let is_present =
+                                g.devices.get(&did).map(|d| d.is_present).unwrap_or(false);
                             let cfg = g.config.devices.get(&did).cloned().unwrap_or_default();
-                            (c, cfg)
+                            let should_auto = cfg.backend == BackendKind::WindowsNative
+                                && g.dongle.detected
+                                && !is_present;
+                            (c, cfg, should_auto)
                         };
                         if is_conn {
                             let _ = ctx.native_tx.send(NativeCommand::DisconnectDevice(did));
                             let _ = ctx.winusb_tx.send(WinUsbCommand::DisconnectAll);
-                        } else if cfg.backend == BackendKind::WinUsbDongle {
-                            let _ = ctx.winusb_tx.send(WinUsbCommand::Connect {
-                                device_id: did,
-                                mac_address: cfg.mac_address,
-                                preferred_codec: cfg.preferred_codec,
-                                sync_volume: cfg.sync_volume,
-                            });
                         } else {
-                            let _ = ctx.native_tx.send(NativeCommand::Connect(did));
+                            if auto_switch_winusb {
+                                cfg.backend = BackendKind::WinUsbDongle;
+                                let mut g = ctx.state.lock().unwrap();
+                                let entry = g.config.devices.entry(did.clone()).or_default();
+                                entry.backend = BackendKind::WinUsbDongle;
+                                let _ = g.config.save();
+                            }
+                            if cfg.backend == BackendKind::WinUsbDongle {
+                                let _ = ctx.winusb_tx.send(WinUsbCommand::Connect {
+                                    device_id: did,
+                                    mac_address: cfg.mac_address,
+                                    preferred_codec: cfg.preferred_codec,
+                                    sync_volume: cfg.sync_volume,
+                                });
+                            } else {
+                                let _ = ctx.native_tx.send(NativeCommand::Connect(did));
+                            }
                         }
                     }
                     _ => {}

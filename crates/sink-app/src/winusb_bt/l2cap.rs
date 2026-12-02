@@ -13,6 +13,8 @@ const L2CAP_CONF_REQ: u8 = 0x04;
 const L2CAP_CONF_RSP: u8 = 0x05;
 const L2CAP_DISCONN_REQ: u8 = 0x06;
 const L2CAP_DISCONN_RSP: u8 = 0x07;
+const L2CAP_ECHO_REQ: u8 = 0x08;
+const L2CAP_ECHO_RSP: u8 = 0x09;
 const L2CAP_INFO_REQ: u8 = 0x0A;
 const L2CAP_INFO_RSP: u8 = 0x0B;
 
@@ -31,6 +33,7 @@ pub struct L2capChannel {
     pub remote_cid: u16,
     pub psm: u16,
     pub kind: ChannelKind,
+    pub conf_sent: bool,
     pub configured_local: bool,
     pub configured_remote: bool,
 }
@@ -98,6 +101,7 @@ impl L2capMux {
                 remote_cid: 0,
                 psm,
                 kind,
+                conf_sent: false,
                 configured_local: false,
                 configured_remote: false,
             },
@@ -154,6 +158,7 @@ impl L2capMux {
                             remote_cid: scid,
                             psm,
                             kind,
+                            conf_sent: true,
                             configured_local: false,
                             configured_remote: false,
                         },
@@ -177,16 +182,33 @@ impl L2capMux {
                     let dcid = u16::from_le_bytes([body[0], body[1]]);
                     let scid = u16::from_le_bytes([body[2], body[3]]);
                     let result = u16::from_le_bytes([body[4], body[5]]);
-                    if result == 0 {
+                    if result == 0x0001 {
+                        // Pending: record remote CID if supplied, keep waiting
                         if let Some(ch) = self.channels.get_mut(&scid) {
-                            ch.remote_cid = dcid;
+                            if dcid != 0 {
+                                ch.remote_cid = dcid;
+                            }
                         }
-                        let cid = self.next_id();
-                        let mut cfg = vec![L2CAP_CONF_REQ, cid, 8, 0];
-                        cfg.extend_from_slice(&dcid.to_le_bytes());
-                        cfg.extend_from_slice(&0u16.to_le_bytes());
-                        cfg.extend_from_slice(&[0x01, 0x02, 0x00, 0x04]);
-                        out.push(Self::wrap_pdu(CID_SIGNALING, &cfg));
+                    } else if result == 0x0000 {
+                        let send_cfg = if let Some(ch) = self.channels.get_mut(&scid) {
+                            ch.remote_cid = dcid;
+                            if !ch.conf_sent {
+                                ch.conf_sent = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if send_cfg {
+                            let cid = self.next_id();
+                            let mut cfg = vec![L2CAP_CONF_REQ, cid, 8, 0];
+                            cfg.extend_from_slice(&dcid.to_le_bytes());
+                            cfg.extend_from_slice(&0u16.to_le_bytes());
+                            cfg.extend_from_slice(&[0x01, 0x02, 0x00, 0x04]);
+                            out.push(Self::wrap_pdu(CID_SIGNALING, &cfg));
+                        }
                     }
                 }
                 L2CAP_CONF_REQ if body.len() >= 4 => {
@@ -221,6 +243,14 @@ impl L2capMux {
                     rsp.extend_from_slice(&scid.to_le_bytes());
                     out.push(Self::wrap_pdu(CID_SIGNALING, &rsp));
                 }
+                L2CAP_ECHO_REQ => {
+                    let mut rsp = Vec::with_capacity(4 + body.len());
+                    rsp.push(L2CAP_ECHO_RSP);
+                    rsp.push(id);
+                    rsp.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                    rsp.extend_from_slice(body);
+                    out.push(Self::wrap_pdu(CID_SIGNALING, &rsp));
+                }
                 L2CAP_INFO_REQ if body.len() >= 2 => {
                     let info_type = u16::from_le_bytes([body[0], body[1]]);
                     let mut rsp = vec![L2CAP_INFO_RSP, id];
@@ -230,6 +260,12 @@ impl L2capMux {
                         rsp.extend_from_slice(&info_type.to_le_bytes());
                         rsp.extend_from_slice(&0u16.to_le_bytes());
                         rsp.extend_from_slice(&0u32.to_le_bytes());
+                    } else if info_type == 0x0003 {
+                        // Fixed Channels Supported (8-byte mask: L2CAP Signaling Channel 0x0001 -> bit 1 = 0x02)
+                        rsp.extend_from_slice(&12u16.to_le_bytes());
+                        rsp.extend_from_slice(&info_type.to_le_bytes());
+                        rsp.extend_from_slice(&0u16.to_le_bytes());
+                        rsp.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0]);
                     } else {
                         rsp.extend_from_slice(&4u16.to_le_bytes());
                         rsp.extend_from_slice(&info_type.to_le_bytes());
@@ -334,5 +370,46 @@ mod tests {
         assert_eq!(done.0, handle);
         assert_eq!(done.1, cid);
         assert_eq!(done.2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn l2cap_handles_pending_then_success_and_echo_and_fixed_channels() {
+        let mut mux = L2capMux::new();
+        let (scid, _req) = mux.build_connect_req(PSM_AVCTP, ChannelKind::Avctp);
+
+        // Pending (0x0001) should NOT emit CONF_REQ yet
+        let mut pending = vec![L2CAP_CONN_RSP, 1, 8, 0];
+        pending.extend_from_slice(&0x0055u16.to_le_bytes()); // dcid
+        pending.extend_from_slice(&scid.to_le_bytes());
+        pending.extend_from_slice(&0x0001u16.to_le_bytes()); // pending
+        pending.extend_from_slice(&0u16.to_le_bytes());
+        assert!(mux.handle_signaling(&pending).is_empty());
+        assert_eq!(mux.channels.get(&scid).unwrap().remote_cid, 0x0055);
+
+        // Success (0x0000) should emit CONF_REQ once
+        let mut succ = vec![L2CAP_CONN_RSP, 1, 8, 0];
+        succ.extend_from_slice(&0x0055u16.to_le_bytes());
+        succ.extend_from_slice(&scid.to_le_bytes());
+        succ.extend_from_slice(&0x0000u16.to_le_bytes());
+        succ.extend_from_slice(&0u16.to_le_bytes());
+        let out = mux.handle_signaling(&succ);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][4], L2CAP_CONF_REQ);
+
+        // Duplicate Success should not emit another CONF_REQ
+        assert!(mux.handle_signaling(&succ).is_empty());
+
+        // Echo Request -> Echo Response
+        let echo_req = [L2CAP_ECHO_REQ, 9, 3, 0, 0xAA, 0xBB, 0xCC];
+        let echo_rsp = mux.handle_signaling(&echo_req);
+        assert_eq!(echo_rsp.len(), 1);
+        assert_eq!(&echo_rsp[0][4..], &[L2CAP_ECHO_RSP, 9, 3, 0, 0xAA, 0xBB, 0xCC]);
+
+        // InfoReq(0x0003 Fixed Channels)
+        let info_req = [L2CAP_INFO_REQ, 10, 2, 0, 0x03, 0x00];
+        let info_rsp = mux.handle_signaling(&info_req);
+        assert_eq!(info_rsp.len(), 1);
+        assert_eq!(info_rsp[0][4], L2CAP_INFO_RSP);
+        assert_eq!(info_rsp[0][12], 0x02);
     }
 }

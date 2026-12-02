@@ -1,6 +1,8 @@
 use futures_lite::future::block_on;
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Direction, EndpointType, Recipient};
 use nusb::{Device, DeviceInfo, Interface};
+use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -84,6 +86,8 @@ pub fn scan_winusb_dongle() -> WinUsbDongleSummary {
 pub struct UsbBtTransport {
     _device: Device,
     iface: Interface,
+    pub vid: u16,
+    pub pid: u16,
     pub evt_ep: u8,
     pub evt_max_pkt: usize,
     pub acl_in_ep: u8,
@@ -100,14 +104,14 @@ impl UsbBtTransport {
             if !is_bt_hci_device(&info) {
                 continue;
             }
+            let vid = info.vendor_id();
+            let pid = info.product_id();
             let device = match info.open() {
                 Ok(d) => d,
                 Err(e) => {
                     last_err = Some(format!(
-                        "Cannot open {} ({:04X}:{:04X}): {e}",
+                        "Cannot open {} ({vid:04X}:{pid:04X}): {e}",
                         device_label(&info),
-                        info.vendor_id(),
-                        info.product_id()
                     ));
                     continue;
                 }
@@ -154,6 +158,8 @@ impl UsbBtTransport {
             return Ok(Self {
                 _device: device,
                 iface,
+                vid,
+                pid,
                 evt_ep,
                 evt_max_pkt,
                 acl_in_ep,
@@ -191,6 +197,55 @@ impl UsbBtTransport {
         Ok(())
     }
 
+    pub fn control_in_vendor(
+        &self,
+        request: u8,
+        value: u16,
+        index: u16,
+        length: u16,
+    ) -> Result<Vec<u8>, String> {
+        let req = ControlIn {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request,
+            value,
+            index,
+            length,
+        };
+        let comp = block_on(self.iface.control_in(req));
+        comp.status
+            .map_err(|e| format!("USB vendor control_in failed: {e}"))?;
+        Ok(comp.data)
+    }
+
+    pub fn control_out_vendor(
+        &self,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let req = ControlOut {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request,
+            value,
+            index,
+            data,
+        };
+        let comp = block_on(self.iface.control_out(req));
+        comp.status
+            .map_err(|e| format!("USB vendor control_out failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn bulk_out_raw(&self, data: Vec<u8>) -> Result<(), String> {
+        let comp = block_on(self.iface.bulk_out(self.acl_out_ep, data));
+        comp.status
+            .map_err(|e| format!("USB bulk_out_raw failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn send_acl_data(&self, handle: u16, l2cap_pdu: &[u8]) -> Result<(), String> {
         const MAX_ACL_CHUNK: usize = 512;
         if l2cap_pdu.is_empty() {
@@ -208,6 +263,64 @@ impl UsbBtTransport {
             comp.status
                 .map_err(|e| format!("USB ACL bulk_out failed: {e}"))?;
         }
+        Ok(())
+    }
+
+    /// On Qualcomm / Foxconn FastConnect controllers (VIDs 0489, 0CF3, 13D3), ensure RAM patch
+    /// + NVM DFU firmware is loaded if the chip is in unpatched cold-boot state.
+    pub fn ensure_qca_firmware_loaded(&self, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+        if !matches!(self.vid, 0x0489 | 0x0CF3 | 0x13D3) {
+            return Ok(());
+        }
+
+        if let Ok(status) = self.control_in_vendor(0x05, 0, 0, 1) {
+            let s = status.first().copied().unwrap_or(0);
+            if (s & 0xC0) == 0xC0 {
+                log(&format!("QCA firmware already loaded (DFU status=0x{s:02X})"));
+                return Ok(());
+            }
+            log(&format!("QCA DFU status=0x{s:02X}, loading firmware..."));
+        }
+
+        let ver = match self.control_in_vendor(0x09, 0, 0, 16) {
+            Ok(v) if v.len() >= 4 => v,
+            Ok(_) | Err(_) => return Ok(()),
+        };
+        let rom_ver = u32::from_le_bytes([ver[0], ver[1], ver[2], ver[3]]);
+        log(&format!("QCA target rom_ver=0x{rom_ver:08x}"));
+
+        let drivers_dir = Path::new(r"C:\Windows\System32\drivers");
+        let rampatch = drivers_dir.join(format!("AthrBT_0x{rom_ver:08x}.dfu"));
+        let nvm_primary = drivers_dir.join(format!("ramps_0x{rom_ver:08x}.dfu"));
+        let nvm_fallback = drivers_dir.join(format!("ramps_0x{rom_ver:08x}_0112.dfu"));
+
+        let mut files = Vec::new();
+        if rampatch.is_file() {
+            files.push(rampatch);
+        }
+        if nvm_primary.is_file() {
+            files.push(nvm_primary);
+        } else if nvm_fallback.is_file() {
+            files.push(nvm_fallback);
+        }
+
+        for file in files {
+            let bytes = std::fs::read(&file)
+                .map_err(|e| format!("Failed reading QCA DFU {}: {e}", file.display()))?;
+            if bytes.is_empty() {
+                continue;
+            }
+            log(&format!("Uploading QCA DFU {} ({} bytes)", file.display(), bytes.len()));
+            let mut chunks = bytes.chunks(4096);
+            if let Some(first) = chunks.next() {
+                self.control_out_vendor(0x01, 0, 0, first)?;
+            }
+            for rest in chunks {
+                self.bulk_out_raw(rest.to_vec())?;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
         Ok(())
     }
 
