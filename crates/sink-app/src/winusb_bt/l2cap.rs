@@ -21,9 +21,11 @@ const L2CAP_INFO_RSP: u8 = 0x0B;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
     Sdp,
+    SdpClient,
     AvdtpSignal,
     AvdtpMedia,
     Avctp,
+    BipObex,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,8 @@ pub struct L2capChannel {
     pub conf_sent: bool,
     pub configured_local: bool,
     pub configured_remote: bool,
+    pub use_fcs: bool,
+    pub rfc_retried: bool,
 }
 
 impl L2capChannel {
@@ -104,6 +108,8 @@ impl L2capMux {
                 conf_sent: false,
                 configured_local: false,
                 configured_remote: false,
+                use_fcs: true,
+                rfc_retried: false,
             },
         );
         let mut sig = Vec::with_capacity(8);
@@ -113,6 +119,39 @@ impl L2capMux {
         sig.extend_from_slice(&psm.to_le_bytes());
         sig.extend_from_slice(&local_cid.to_le_bytes());
         (local_cid, Self::wrap_pdu(CID_SIGNALING, &sig))
+    }
+
+    pub fn build_disconn_req(&mut self, local_cid: u16) -> Option<Vec<u8>> {
+        let ch = self.channels.remove(&local_cid)?;
+        if ch.remote_cid == 0 {
+            return None;
+        }
+        let id = self.next_id();
+        let mut sig = vec![L2CAP_DISCONN_REQ, id, 4, 0];
+        sig.extend_from_slice(&ch.remote_cid.to_le_bytes());
+        sig.extend_from_slice(&ch.local_cid.to_le_bytes());
+        Some(Self::wrap_pdu(CID_SIGNALING, &sig))
+    }
+
+    fn build_conf_req_for_channel(&mut self, dcid: u16, kind: ChannelKind, rfc_override: Option<&[u8]>) -> Vec<u8> {
+        let cid = self.next_id();
+        let mut opts = vec![0x01, 0x02, 0x00, 0x04]; // MTU = 1024
+        if kind == ChannelKind::BipObex {
+            if let Some(rfc) = rfc_override {
+                opts.extend_from_slice(rfc);
+            } else {
+                // RFC Mode=0x03 (ERTM), TxWin=16, MaxTx=10, RetransTo=2000ms, MonTo=12000ms, MaxPDU=1008
+                opts.extend_from_slice(&[
+                    0x04, 0x09, 0x03, 16, 10, 0xD0, 0x07, 0xE0, 0x2E, 0xF0, 0x03,
+                ]);
+            }
+        }
+        let mut cfg = vec![L2CAP_CONF_REQ, cid];
+        cfg.extend_from_slice(&((4 + opts.len()) as u16).to_le_bytes());
+        cfg.extend_from_slice(&dcid.to_le_bytes());
+        cfg.extend_from_slice(&0u16.to_le_bytes());
+        cfg.extend_from_slice(&opts);
+        Self::wrap_pdu(CID_SIGNALING, &cfg)
     }
 
     /// Handles an incoming L2CAP signaling command and returns optional outbound L2CAP PDUs.
@@ -161,6 +200,8 @@ impl L2capMux {
                             conf_sent: true,
                             configured_local: false,
                             configured_remote: false,
+                            use_fcs: true,
+                            rfc_retried: false,
                         },
                     );
                     let mut rsp = vec![L2CAP_CONN_RSP, id, 8, 0];
@@ -171,12 +212,7 @@ impl L2capMux {
                     out.push(Self::wrap_pdu(CID_SIGNALING, &rsp));
 
                     // Send our ConfigReq with MTU 1024
-                    let cid = self.next_id();
-                    let mut cfg = vec![L2CAP_CONF_REQ, cid, 8, 0];
-                    cfg.extend_from_slice(&scid.to_le_bytes());
-                    cfg.extend_from_slice(&0u16.to_le_bytes());
-                    cfg.extend_from_slice(&[0x01, 0x02, 0x00, 0x04]); // MTU = 1024
-                    out.push(Self::wrap_pdu(CID_SIGNALING, &cfg));
+                    out.push(self.build_conf_req_for_channel(scid, kind, None));
                 }
                 L2CAP_CONN_RSP if body.len() >= 8 => {
                     let dcid = u16::from_le_bytes([body[0], body[1]]);
@@ -190,39 +226,56 @@ impl L2capMux {
                             }
                         }
                     } else if result == 0x0000 {
-                        let send_cfg = if let Some(ch) = self.channels.get_mut(&scid) {
+                        let send_kind = if let Some(ch) = self.channels.get_mut(&scid) {
                             ch.remote_cid = dcid;
                             if !ch.conf_sent {
                                 ch.conf_sent = true;
-                                true
+                                Some(ch.kind)
                             } else {
-                                false
+                                None
                             }
                         } else {
-                            false
+                            None
                         };
-                        if send_cfg {
-                            let cid = self.next_id();
-                            let mut cfg = vec![L2CAP_CONF_REQ, cid, 8, 0];
-                            cfg.extend_from_slice(&dcid.to_le_bytes());
-                            cfg.extend_from_slice(&0u16.to_le_bytes());
-                            cfg.extend_from_slice(&[0x01, 0x02, 0x00, 0x04]);
-                            out.push(Self::wrap_pdu(CID_SIGNALING, &cfg));
+                        if let Some(kind) = send_kind {
+                            out.push(self.build_conf_req_for_channel(dcid, kind, None));
                         }
                     }
                 }
                 L2CAP_CONF_REQ if body.len() >= 4 => {
                     let dcid = u16::from_le_bytes([body[0], body[1]]);
+                    let opts = &body[4..];
+                    let mut echo_rfc: Vec<u8> = Vec::new();
+                    let mut fcs_zero = false;
+                    let mut op = 0usize;
+                    while op + 2 <= opts.len() {
+                        let otype = opts[op] & 0x7F;
+                        let olen = opts[op + 1] as usize;
+                        if op + 2 + olen > opts.len() {
+                            break;
+                        }
+                        let oval = &opts[op + 2..op + 2 + olen];
+                        if otype == 0x04 && olen == 9 {
+                            echo_rfc.clear();
+                            echo_rfc.extend_from_slice(&opts[op..op + 2 + olen]);
+                        } else if otype == 0x05 && olen == 1 && oval[0] == 0x00 {
+                            fcs_zero = true;
+                        }
+                        op += 2 + olen;
+                    }
                     let scid = if let Some(ch) = self.channels.get_mut(&dcid) {
                         ch.configured_remote = true;
+                        ch.use_fcs = !fcs_zero;
                         ch.remote_cid
                     } else {
                         0
                     };
-                    let mut rsp = vec![L2CAP_CONF_RSP, id, 6, 0];
+                    let mut rsp = vec![L2CAP_CONF_RSP, id];
+                    rsp.extend_from_slice(&((6 + echo_rfc.len()) as u16).to_le_bytes());
                     rsp.extend_from_slice(&scid.to_le_bytes());
                     rsp.extend_from_slice(&0u16.to_le_bytes()); // flags
                     rsp.extend_from_slice(&0u16.to_le_bytes()); // result = Success
+                    rsp.extend_from_slice(&echo_rfc);
                     out.push(Self::wrap_pdu(CID_SIGNALING, &rsp));
                 }
                 L2CAP_CONF_RSP if body.len() >= 6 => {
@@ -231,6 +284,33 @@ impl L2capMux {
                     if result == 0 {
                         if let Some(ch) = self.channels.get_mut(&scid) {
                             ch.configured_local = true;
+                        }
+                    } else if result == 0x0001 && body.len() > 6 {
+                        // Unacceptable Parameters: retry once adopting peer's suggested RFC option
+                        let opts = &body[6..];
+                        let mut peer_rfc: Option<Vec<u8>> = None;
+                        let mut op = 0usize;
+                        while op + 2 <= opts.len() {
+                            let otype = opts[op] & 0x7F;
+                            let olen = opts[op + 1] as usize;
+                            if op + 2 + olen > opts.len() {
+                                break;
+                            }
+                            if otype == 0x04 && olen == 9 {
+                                peer_rfc = Some(opts[op..op + 2 + olen].to_vec());
+                            }
+                            op += 2 + olen;
+                        }
+                        let retry_info = self.channels.get_mut(&scid).and_then(|ch| {
+                            if !ch.rfc_retried && ch.remote_cid != 0 {
+                                ch.rfc_retried = true;
+                                Some((ch.remote_cid, ch.kind))
+                            } else {
+                                None
+                            }
+                        });
+                        if let (Some((rcid, kind)), Some(rfc)) = (retry_info, peer_rfc) {
+                            out.push(self.build_conf_req_for_channel(rcid, kind, Some(&rfc)));
                         }
                     }
                 }
@@ -255,11 +335,11 @@ impl L2capMux {
                     let info_type = u16::from_le_bytes([body[0], body[1]]);
                     let mut rsp = vec![L2CAP_INFO_RSP, id];
                     if info_type == 0x0002 {
-                        // Extended features mask
+                        // Extended features mask: ERTM (bit 3) | FCS Option (bit 5) = 0x0028
                         rsp.extend_from_slice(&8u16.to_le_bytes());
                         rsp.extend_from_slice(&info_type.to_le_bytes());
                         rsp.extend_from_slice(&0u16.to_le_bytes());
-                        rsp.extend_from_slice(&0u32.to_le_bytes());
+                        rsp.extend_from_slice(&0x0000_0028u32.to_le_bytes());
                     } else if info_type == 0x0003 {
                         // Fixed Channels Supported (8-byte mask: L2CAP Signaling Channel 0x0001 -> bit 1 = 0x02)
                         rsp.extend_from_slice(&12u16.to_le_bytes());

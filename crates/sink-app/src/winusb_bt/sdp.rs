@@ -172,8 +172,8 @@ fn build_avrcp_ct_record() -> Vec<u8> {
     attrs.extend_from_slice(&[
         0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x06,
     ]);
-    // SupportedFeatures (0x0311): Category 1 Player/Recorder
-    attrs.extend_from_slice(&attr_u16(0x0311, 0x0001));
+    // SupportedFeatures (0x0311): Category 1 Player/Recorder + Cover Art (GetImageProps 0x0080 | GetImage 0x0100 | GetLinkedThumb 0x0200)
+    attrs.extend_from_slice(&attr_u16(0x0311, 0x0381));
     wrap_seq(&attrs)
 }
 
@@ -196,6 +196,123 @@ fn build_avrcp_tg_record() -> Vec<u8> {
     // SupportedFeatures (0x0311): Category 2 Monitor/Amplifier (Absolute Volume)
     attrs.extend_from_slice(&attr_u16(0x0311, 0x0002));
     wrap_seq(&attrs)
+}
+
+/// Build an SDP_ServiceSearchAttributeRequest (0x06) querying AV_RemoteControlTarget (0x110C)
+/// for all attributes (0x0000..=0xFFFF) so we can discover Cover Art BIP/OBEX L2CAP PSM.
+pub fn build_sdp_avrcp_tg_search_attr_req(txn_id: u16) -> Vec<u8> {
+    let body: [u8; 15] = [
+        0x35, 0x03, 0x19, 0x11, 0x0C, // ServiceSearchPattern: [UUID16(0x110C)]
+        0xFF, 0xFF, // MaxAttributeByteCount = 65535
+        0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF, // AttributeIDList: range 0x0000..=0xFFFF
+        0x00, // ContinuationState = 0
+    ];
+    let mut full = Vec::with_capacity(5 + body.len());
+    full.push(0x06);
+    full.extend_from_slice(&txn_id.to_be_bytes());
+    full.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    full.extend_from_slice(&body);
+    full
+}
+
+/// Parse an SDP element header, returning `(tag, payload_slice, next_offset)`.
+fn read_des_elem(data: &[u8], pos: usize) -> Option<(u8, &[u8], usize)> {
+    if pos >= data.len() {
+        return None;
+    }
+    let desc = data[pos];
+    let elem_type = desc >> 3;
+    let size_idx = desc & 0x07;
+    if elem_type == 0 {
+        return Some((desc, &[], pos + 1));
+    }
+    let (hdr_len, val_len) = match size_idx {
+        0 => (1, 1),
+        1 => (1, 2),
+        2 => (1, 4),
+        3 => (1, 8),
+        4 => (1, 16),
+        5 => {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            (2, data[pos + 1] as usize)
+        }
+        6 => {
+            if pos + 3 > data.len() {
+                return None;
+            }
+            (3, u16::from_be_bytes([data[pos + 1], data[pos + 2]]) as usize)
+        }
+        7 => {
+            if pos + 5 > data.len() {
+                return None;
+            }
+            (
+                5,
+                u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]])
+                    as usize,
+            )
+        }
+        _ => return None,
+    };
+    let start = pos + hdr_len;
+    let end = start.checked_add(val_len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((desc, &data[start..end], end))
+}
+
+fn find_obex_psm_in_des(des_bytes: &[u8]) -> Option<u16> {
+    // Check if this sequence itself is a ProtocolDescriptorList containing L2CAP(PSM) + OBEX(0x0008).
+    let mut l2cap_psm: Option<u16> = None;
+    let mut has_obex = false;
+    let mut pos = 0usize;
+    while pos < des_bytes.len() {
+        let Some((desc, body, next)) = read_des_elem(des_bytes, pos) else {
+            break;
+        };
+        pos = next;
+        let elem_type = desc >> 3;
+        if elem_type == 6 || elem_type == 7 {
+            // Recurse into inner DES/DEA first
+            if let Some(psm) = find_obex_psm_in_des(body) {
+                return Some(psm);
+            }
+            // Also inspect if this inner DES is a single protocol entry [UUID, param...]
+            if let Some((_, p_uuid, p_next)) = read_des_elem(body, 0) {
+                if p_uuid == [0x01, 0x00] {
+                    if let Some((p_desc, p_val, _)) = read_des_elem(body, p_next) {
+                        if p_desc == 0x09 && p_val.len() == 2 {
+                            l2cap_psm = Some(u16::from_be_bytes([p_val[0], p_val[1]]));
+                        }
+                    }
+                } else if p_uuid == [0x00, 0x08] {
+                    has_obex = true;
+                }
+            }
+        }
+    }
+    if has_obex {
+        if let Some(psm) = l2cap_psm {
+            if psm >= 0x1001 {
+                return Some(psm);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the dynamic L2CAP PSM for AVRCP 1.6 Cover Art (BIP/OBEX) from an
+/// SDP_ServiceSearchAttributeResponse (0x07).
+pub fn parse_sdp_cover_art_psm(pdu: &[u8]) -> Option<u16> {
+    if pdu.len() < 8 || pdu[0] != 0x07 {
+        return None;
+    }
+    let attr_list_len = u16::from_be_bytes([pdu[5], pdu[6]]) as usize;
+    let end = (7 + attr_list_len).min(pdu.len());
+    find_obex_psm_in_des(&pdu[7..end])
 }
 
 #[cfg(test)]
@@ -279,5 +396,40 @@ mod tests {
         assert!(arsp
             .windows(6)
             .any(|w| w == [0x09, 0x03, 0x11, 0x09, 0x00, 0x02]));
+    }
+
+    #[test]
+    fn parses_cover_art_obex_psm_from_sdp_response() {
+        // Simulate AttributeList with AdditionalProtocolDescriptorLists (0x000D):
+        // Stack 1: AVCTP Browsing (PSM 0x001B)
+        let stack1 = vec![
+            0x35, 0x0D, // DES len 13
+            0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B, // L2CAP + PSM 0x001B
+            0x35, 0x03, 0x19, 0x00, 0x17, // AVCTP
+        ];
+        // Stack 2: L2CAP PSM 0x1005 + OBEX (0x0008)
+        let stack2 = vec![
+            0x35, 0x0D, // DES len 13
+            0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x10, 0x05, // L2CAP + PSM 0x1005
+            0x35, 0x03, 0x19, 0x00, 0x08, // OBEX
+        ];
+        let mut stacks = Vec::new();
+        stacks.extend_from_slice(&stack1);
+        stacks.extend_from_slice(&stack2);
+        let outer_lists = wrap_seq(&stacks);
+        let mut attrs = Vec::new();
+        attrs.extend_from_slice(&attr_u16(0x0311, 0x0381));
+        attrs.extend_from_slice(&[0x09, 0x00, 0x0D]);
+        attrs.extend_from_slice(&outer_lists);
+        let record = wrap_seq(&attrs);
+        let attr_lists = wrap_seq(&record);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&(attr_lists.len() as u16).to_be_bytes());
+        body.extend_from_slice(&attr_lists);
+        body.push(0x00);
+        let rsp = wrap_sdp(0x07, &[0x00, 0x01], &body);
+
+        assert_eq!(parse_sdp_cover_art_psm(&rsp), Some(0x1005));
     }
 }

@@ -22,6 +22,7 @@ pub struct BridgeState {
     pub status_banner: String,
     pub hfp_global_status: String,
     pub start_on_boot: bool,
+    pub output_gain_db: f32,
     pub any_connected: bool,
     pub telemetry: BridgeTelemetry,
 }
@@ -149,6 +150,10 @@ pub enum BridgeCommand {
     MediaPrev,
     SetStartOnBoot {
         value: bool,
+    },
+    SetOutputGainDb {
+        #[serde(rename = "gainDb")]
+        gain_db: f32,
     },
     Shutdown,
 }
@@ -299,6 +304,7 @@ pub fn snapshot_bridge_state(state: &AppStateHandle) -> BridgeState {
         status_banner: g.status_banner.clone(),
         hfp_global_status: g.hfp_global_status.clone(),
         start_on_boot: g.config.start_on_boot,
+        output_gain_db: g.config.output_gain_db,
         any_connected,
         telemetry: BridgeTelemetry {
             backend: g.telemetry.backend.clone(),
@@ -594,6 +600,15 @@ fn dispatch_command(
                 let _ = g.config.save();
             }
         }
+        BridgeCommand::SetOutputGainDb { gain_db } => {
+            let clamped = crate::config::clamp_output_gain_db(gain_db);
+            crate::winusb_bt::audio_out::set_output_gain_db(clamped);
+            let mut g = state.lock().unwrap();
+            g.config.output_gain_db = clamped;
+            let _ = g.config.save();
+            drop(g);
+            crate::events::notify_ui(state);
+        }
         BridgeCommand::Shutdown => return true,
     }
     false
@@ -615,6 +630,14 @@ mod tests {
             BridgeCommand::SetCodec { ref device_id, ref codec } if device_id == "dev-1" && codec == "Ldac"
         ));
 
+        let gain_cmd: BridgeCommand =
+            serde_json::from_str(r#"{"type":"SetOutputGainDb","gainDb":-3.0}"#)
+                .expect("parse SetOutputGainDb");
+        assert!(matches!(
+            gain_cmd,
+            BridgeCommand::SetOutputGainDb { gain_db } if (gain_db - (-3.0)).abs() < 1e-6
+        ));
+
         let shutdown: BridgeCommand =
             serde_json::from_str(r#"{"type":"Shutdown"}"#).expect("parse Shutdown");
         assert!(matches!(shutdown, BridgeCommand::Shutdown));
@@ -626,6 +649,7 @@ mod tests {
         let serialized = serde_json::to_string(&snap).expect("serialize BridgeState");
         assert!(serialized.contains("\"devices\":["));
         assert!(serialized.contains("\"telemetry\":{"));
+        assert!(serialized.contains("\"outputGainDb\":-9.0"));
         assert!(serialized.contains("\"Galaxy\""));
         assert_eq!(encode_base64(&[1, 2, 3, 4]), "AQIDBA==");
     }

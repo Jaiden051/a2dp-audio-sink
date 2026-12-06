@@ -136,6 +136,12 @@ public sealed partial class MainWindow : Window
                 : "No WinUSB Bluetooth Dongle Detected";
             DongleInfoBar.Message = state.Dongle.Description;
             BootToggle.IsOn = state.StartOnBoot;
+            double gainDb = Math.Clamp(Math.Round(state.OutputGainDb), -24.0, 6.0);
+            if (Math.Abs(GainSlider.Value - gainDb) > 0.05)
+            {
+                GainSlider.Value = gainDb;
+            }
+            GainValueText.Text = FormatGainDb(gainDb);
             StatusBannerText.Text = $"Status: {state.StatusBanner}";
             HfpGlobalText.Text = $"HFP Transport: {state.HfpGlobalStatus}";
             VersionText.Text = $"Version {state.Version}";
@@ -471,6 +477,25 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents) return;
         _bridge.Send(new { type = "SetStartOnBoot", value = BootToggle.IsOn });
+    }
+
+    private static string FormatGainDb(double db) =>
+        db > 0 ? $"+{db:0} dB" : $"{db:0} dB";
+
+    private void GainSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        double db = Math.Clamp(Math.Round(e.NewValue), -24.0, 6.0);
+        if (GainValueText != null)
+        {
+            GainValueText.Text = FormatGainDb(db);
+        }
+        if (_suppressUiEvents || _bridge == null) return;
+        _bridge.Send(new { type = "SetOutputGainDb", gainDb = db });
+    }
+
+    private void ResetGain_Click(object sender, RoutedEventArgs e)
+    {
+        GainSlider.Value = -9.0;
     }
 
     private void PlayPauseMedia_Click(object sender, RoutedEventArgs e)

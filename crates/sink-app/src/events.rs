@@ -277,6 +277,7 @@ pub enum MediaCommand {
         artist: String,
         album: String,
         playing: bool,
+        art_encoded: Option<Vec<u8>>,
     },
 }
 

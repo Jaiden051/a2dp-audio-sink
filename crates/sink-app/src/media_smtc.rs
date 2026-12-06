@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use windows::core::{factory, HSTRING};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat};
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -12,7 +12,10 @@ use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
     SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
 };
-use windows::Storage::Streams::IRandomAccessStreamReference;
+use windows::Storage::Streams::{
+    DataWriter, IRandomAccessStreamReference, InMemoryRandomAccessStream,
+    RandomAccessStreamReference,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
@@ -123,6 +126,74 @@ fn decode_thumbnail_offline(thumb_ref: &IRandomAccessStreamReference) -> Option<
     }
 }
 
+fn decode_encoded_art(bytes: &[u8]) -> Option<(RandomAccessStreamReference, (u32, u32, Vec<u8>))> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mem_stream = InMemoryRandomAccessStream::new().ok()?;
+    let writer = DataWriter::CreateDataWriter(&mem_stream.GetOutputStreamAt(0).ok()?).ok()?;
+    writer.WriteBytes(bytes).ok()?;
+    writer.StoreAsync().ok()?.get().ok()?;
+    writer.FlushAsync().ok()?.get().ok()?;
+    let _ = writer.DetachStream();
+    let _ = mem_stream.Seek(0);
+
+    let thumb_ref = RandomAccessStreamReference::CreateFromStream(&mem_stream).ok()?;
+    let decoder = BitmapDecoder::CreateAsync(&mem_stream).ok()?.get().ok()?;
+    let orig_w = decoder.PixelWidth().ok()?;
+    let orig_h = decoder.PixelHeight().ok()?;
+    if orig_w == 0 || orig_h == 0 || orig_w > 4096 || orig_h > 4096 {
+        return None;
+    }
+
+    let (target_w, target_h) = if orig_w > 256 || orig_h > 256 {
+        let scale = 256.0f64 / (orig_w.max(orig_h) as f64);
+        (
+            ((orig_w as f64 * scale).round() as u32).max(1),
+            ((orig_h as f64 * scale).round() as u32).max(1),
+        )
+    } else {
+        (orig_w, orig_h)
+    };
+
+    let transform = BitmapTransform::new().ok()?;
+    if target_w != orig_w || target_h != orig_h {
+        let _ = transform.SetScaledWidth(target_w);
+        let _ = transform.SetScaledHeight(target_h);
+    }
+
+    let provider = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &transform,
+            windows::Graphics::Imaging::ExifOrientationMode::RespectExifOrientation,
+            windows::Graphics::Imaging::ColorManagementMode::ColorManageToSRgb,
+        )
+        .ok()?
+        .get()
+        .ok()?;
+    let px_vec = provider.DetachPixelData().ok()?.to_vec();
+    if px_vec.len() == (target_w as usize) * (target_h as usize) * 4 {
+        Some((thumb_ref, (target_w, target_h, px_vec)))
+    } else {
+        None
+    }
+}
+
+fn art_fingerprint(bytes: &[u8]) -> (usize, [u8; 16], [u8; 16]) {
+    let mut head = [0u8; 16];
+    let mut tail = [0u8; 16];
+    let hlen = bytes.len().min(16);
+    head[..hlen].copy_from_slice(&bytes[..hlen]);
+    if !bytes.is_empty() {
+        let start = bytes.len().saturating_sub(16);
+        let tlen = bytes.len() - start;
+        tail[..tlen].copy_from_slice(&bytes[start..]);
+    }
+    (bytes.len(), head, tail)
+}
+
 fn media_loop(
     state: AppStateHandle,
     ext_rx: Receiver<MediaCommand>,
@@ -174,6 +245,8 @@ fn media_loop(
     let mut dongle_active = false;
     let mut last_track_sig = String::new();
     let mut cached_art: Option<(u32, u32, Vec<u8>)> = None;
+    let mut last_dongle_art_fp: Option<(usize, [u8; 16], [u8; 16])> = None;
+    let mut cached_dongle_art: Option<(RandomAccessStreamReference, (u32, u32, Vec<u8>))> = None;
 
     while let Ok(ev) = int_rx.recv() {
         // Lazily attach app-owned SMTC once UI HWND exists (used strictly for WinUSB dongle mode)
@@ -221,8 +294,25 @@ fn media_loop(
                 artist,
                 album,
                 playing,
+                art_encoded,
             }) => {
                 dongle_active = active;
+                if active {
+                    if let Some(ref raw_art) = art_encoded {
+                        let fp = art_fingerprint(raw_art);
+                        if last_dongle_art_fp != Some(fp) {
+                            last_dongle_art_fp = Some(fp);
+                            cached_dongle_art = decode_encoded_art(raw_art);
+                        }
+                    } else {
+                        last_dongle_art_fp = None;
+                        cached_dongle_art = None;
+                    }
+                } else {
+                    last_dongle_art_fp = None;
+                    cached_dongle_art = None;
+                }
+
                 if let Some(ref smtc) = app_smtc {
                     let _ = smtc.SetIsEnabled(active);
                     if active {
@@ -243,11 +333,15 @@ fn media_loop(
                                 let _ = mp.SetArtist(&HSTRING::from(artist.as_str()));
                                 let _ = mp.SetAlbumTitle(&HSTRING::from(album.as_str()));
                             }
+                            if let Some((ref thumb_ref, _)) = cached_dongle_art {
+                                let _ = upd.SetThumbnail(thumb_ref);
+                            }
                             let _ = upd.Update();
                         }
                     }
                 }
                 if active {
+                    let art_bgra = cached_dongle_art.as_ref().map(|(_, px)| px.clone());
                     let mut g = state.lock().unwrap();
                     g.now_playing = NowPlayingInfo {
                         title,
@@ -255,7 +349,7 @@ fn media_loop(
                         album,
                         is_playing: playing,
                         source_label: String::from("WinUSB AVRCP"),
-                        art_bgra: None,
+                        art_bgra,
                         has_session: true,
                     };
                     drop(g);
@@ -336,6 +430,11 @@ fn media_loop(
                             let sig = format!("{title}|{artist}|{album}");
                             if sig != last_track_sig {
                                 last_track_sig = sig;
+                                cached_art = props
+                                    .Thumbnail()
+                                    .ok()
+                                    .and_then(|t| decode_thumbnail_offline(&t));
+                            } else if cached_art.is_none() {
                                 cached_art = props
                                     .Thumbnail()
                                     .ok()

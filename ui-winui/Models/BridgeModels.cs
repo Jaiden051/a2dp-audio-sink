@@ -29,6 +29,9 @@ public sealed class BridgeState
     [JsonPropertyName("startOnBoot")]
     public bool StartOnBoot { get; set; }
 
+    [JsonPropertyName("outputGainDb")]
+    public double OutputGainDb { get; set; } = -9.0;
+
     [JsonPropertyName("anyConnected")]
     public bool AnyConnected { get; set; }
 

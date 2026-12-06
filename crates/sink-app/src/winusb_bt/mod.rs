@@ -1,6 +1,7 @@
 pub mod audio_out;
 pub mod avdtp;
 pub mod avrcp;
+pub mod bip;
 pub mod codecs;
 pub mod dongle;
 pub mod hci;
@@ -15,10 +16,13 @@ use crate::volume_sync;
 use audio_out::AudioOutputWorker;
 use avdtp::{strip_rtp_header, AvdtpSession, NegotiatedCodec};
 use avrcp::{build_passthrough_pair, AvrcpEngine};
+use bip::BipCoverArtClient;
 use codecs::{aac::AacDecoder, aptx::AptxDecoder, ldac::LdacDecoder, sbc::SbcDecoder};
 use dongle::{scan_winusb_dongle, UsbBtTransport};
 use futures_lite::future::{block_on, or};
-use l2cap::{AclReassembler, ChannelKind, L2capMux, CID_SIGNALING, PSM_AVCTP, PSM_AVDTP};
+use l2cap::{
+    AclReassembler, ChannelKind, L2capMux, CID_SIGNALING, PSM_AVCTP, PSM_AVDTP, PSM_SDP,
+};
 use nusb::transfer::{Queue, RequestBuffer};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -600,13 +604,19 @@ pub fn probe_winusb_controller() -> Result<String, String> {
     }
 }
 
-fn publish_avrcp_meta(media_tx: &Sender<MediaCommand>, engine: &AvrcpEngine, playing: bool) {
+fn publish_avrcp_meta(
+    media_tx: &Sender<MediaCommand>,
+    engine: &AvrcpEngine,
+    playing: bool,
+    art_encoded: Option<Vec<u8>>,
+) {
     let _ = media_tx.send(MediaCommand::UpdateDongleMetadata {
         active: true,
         title: engine.meta.title.clone(),
         artist: engine.meta.artist.clone(),
         album: engine.meta.album.clone(),
         playing,
+        art_encoded,
     });
 }
 
@@ -617,6 +627,7 @@ fn clear_avrcp_meta(media_tx: &Sender<MediaCommand>) {
         artist: String::new(),
         album: String::new(),
         playing: false,
+        art_encoded: None,
     });
 }
 
@@ -860,6 +871,14 @@ fn run_winusb_session(
     let mut active_peer_mac = target.as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
     let mut avctp_initialized = false;
     let mut outbound_l2cap_started = false;
+    let mut sdp_client_queried = false;
+    let mut sdp_req_sent = false;
+    let mut bip_psm: Option<u16> = None;
+    let mut bip_connect_started = false;
+    let mut bip_connected_flag = false;
+    let mut bip_client = BipCoverArtClient::new();
+    let mut last_art_handle = String::new();
+    let mut current_art_bytes: Option<Vec<u8>> = None;
     let mut last_synced_vol = init_vol;
     let mut last_remote_vol_applied = Instant::now() - Duration::from_secs(2);
     let mut passthrough_txn: u8 = 0;
@@ -1038,7 +1057,19 @@ fn run_winusb_session(
                             for req in avrcp.initial_ct_requests() {
                                 send_to_avctp(&transport, &l2cap, h, &req);
                             }
-                            publish_avrcp_meta(media_tx, &avrcp, avdtp.streaming);
+                            if !sdp_client_queried {
+                                sdp_client_queried = true;
+                                sdp_req_sent = false;
+                                let (_, req_sdp) =
+                                    l2cap.build_connect_req(PSM_SDP, ChannelKind::SdpClient);
+                                let _ = transport.send_acl_data(h, &req_sdp);
+                            }
+                            publish_avrcp_meta(
+                                media_tx,
+                                &avrcp,
+                                avdtp.streaming,
+                                current_art_bytes.clone(),
+                            );
                             if avrcp.sync_volume {
                                 let mut g = state.lock().unwrap();
                                 g.dongle.synced_volume_pct =
@@ -1157,6 +1188,14 @@ fn run_winusb_session(
                             );
                             avctp_initialized = false;
                             outbound_l2cap_started = false;
+                            sdp_client_queried = false;
+                            sdp_req_sent = false;
+                            bip_psm = None;
+                            bip_connect_started = false;
+                            bip_connected_flag = false;
+                            bip_client = BipCoverArtClient::new();
+                            last_art_handle.clear();
+                            current_art_bytes = None;
                             last_streaming = false;
                             media_pkt_count = 0;
                             clear_avrcp_meta(media_tx);
@@ -1312,7 +1351,14 @@ fn run_winusb_session(
                             for req in avrcp.initial_ct_requests() {
                                 send_to_avctp(&transport, &l2cap, h, &req);
                             }
-                            publish_avrcp_meta(media_tx, &avrcp, avdtp.streaming);
+                            if !sdp_client_queried {
+                                sdp_client_queried = true;
+                                sdp_req_sent = false;
+                                let (_, req_sdp) =
+                                    l2cap.build_connect_req(PSM_SDP, ChannelKind::SdpClient);
+                                let _ = transport.send_acl_data(h, &req_sdp);
+                            }
+                            publish_avrcp_meta(media_tx, &avrcp, avdtp.streaming, current_art_bytes.clone());
                             if avrcp.sync_volume {
                                 let mut g = state.lock().unwrap();
                                 g.dongle.synced_volume_pct =
@@ -1320,6 +1366,44 @@ fn run_winusb_session(
                                 drop(g);
                                 notify_ui(state);
                             }
+                        }
+                        if !sdp_req_sent && l2cap.is_channel_ready(ChannelKind::SdpClient) {
+                            if let Some(ch) = l2cap
+                                .channels
+                                .values()
+                                .find(|c| c.kind == ChannelKind::SdpClient && c.is_ready())
+                            {
+                                sdp_req_sent = true;
+                                let req = sdp::build_sdp_avrcp_tg_search_attr_req(1);
+                                let _ = transport
+                                    .send_acl_data(h, &L2capMux::wrap_pdu(ch.remote_cid, &req));
+                            }
+                        }
+                        if !bip_connected_flag && l2cap.is_channel_ready(ChannelKind::BipObex) {
+                            if let Some(ch) = l2cap
+                                .channels
+                                .values()
+                                .find(|c| c.kind == ChannelKind::BipObex && c.is_ready())
+                            {
+                                bip_connected_flag = true;
+                                logger.line(&format!(
+                                    "BIP L2CAP ERTM ready (remote_cid=0x{:04X} fcs={})",
+                                    ch.remote_cid, ch.use_fcs
+                                ));
+                                for f in bip_client.start_connect(ch.remote_cid, ch.use_fcs) {
+                                    let _ = transport.send_acl_data(h, &f);
+                                }
+                            }
+                        }
+                        if bip_connect_started
+                            && !l2cap
+                                .channels
+                                .values()
+                                .any(|c| c.kind == ChannelKind::BipObex)
+                        {
+                            bip_connect_started = false;
+                            bip_connected_flag = false;
+                            bip_client = BipCoverArtClient::new();
                         }
                     } else if let Some(ch) = l2cap.channels.get(&cid).cloned() {
                         match ch.kind {
@@ -1341,6 +1425,44 @@ fn run_winusb_session(
                                         "SDP unhandled req [{}]",
                                         fmt_hex_prefix(&payload, 16)
                                     ));
+                                }
+                            }
+                            ChannelKind::SdpClient => {
+                                let found = sdp::parse_sdp_cover_art_psm(&payload);
+                                logger.line(&format!(
+                                    "Cover Art SDP response len={} -> BIP PSM={found:?}",
+                                    payload.len()
+                                ));
+                                bip_psm = found;
+                                if let Some(disc) = l2cap.build_disconn_req(ch.local_cid) {
+                                    let _ = transport.send_acl_data(h, &disc);
+                                }
+                                if let Some(psm) = bip_psm {
+                                    if !last_art_handle.is_empty() && !bip_connect_started {
+                                        bip_connect_started = true;
+                                        let (_, req) =
+                                            l2cap.build_connect_req(psm, ChannelKind::BipObex);
+                                        let _ = transport.send_acl_data(h, &req);
+                                    }
+                                }
+                            }
+                            ChannelKind::BipObex => {
+                                let bres = bip_client.on_ertm_pdu(&payload);
+                                if let Some(ref msg) = bres.log {
+                                    logger.line(msg);
+                                }
+                                for f in bres.outbound {
+                                    let _ = transport.send_acl_data(h, &f);
+                                }
+                                if let Some((_art_handle, bytes)) = bres.completed_art {
+                                    current_art_bytes = Some(bytes);
+                                    let playing = avrcp.meta.playing || avdtp.streaming;
+                                    publish_avrcp_meta(
+                                        media_tx,
+                                        &avrcp,
+                                        playing,
+                                        current_art_bytes.clone(),
+                                    );
                                 }
                             }
                             ChannelKind::AvdtpSignal => {
@@ -1380,7 +1502,12 @@ fn run_winusb_session(
                                             audio_out.flush();
                                         }
                                         if avctp_initialized {
-                                            publish_avrcp_meta(media_tx, &avrcp, avdtp.streaming);
+                                            publish_avrcp_meta(
+                                                media_tx,
+                                                &avrcp,
+                                                avdtp.streaming,
+                                                current_art_bytes.clone(),
+                                            );
                                         }
                                         if avdtp.streaming && avctp_initialized {
                                             for req in avrcp.initial_ct_requests() {
@@ -1487,8 +1614,35 @@ fn run_winusb_session(
                                     send_to_avctp(&transport, &l2cap, h, out_pdu);
                                 }
                                 if step.metadata_updated {
+                                    if avrcp.meta.cover_art_handle != last_art_handle {
+                                        last_art_handle = avrcp.meta.cover_art_handle.clone();
+                                        current_art_bytes = None;
+                                        if !last_art_handle.is_empty() {
+                                            logger.line(&format!(
+                                                "AVRCP cover art handle={last_art_handle}"
+                                            ));
+                                            for f in bip_client.queue_handle(&last_art_handle) {
+                                                let _ = transport.send_acl_data(h, &f);
+                                            }
+                                            if let Some(psm) = bip_psm {
+                                                if !bip_connect_started {
+                                                    bip_connect_started = true;
+                                                    let (_, req) = l2cap.build_connect_req(
+                                                        psm,
+                                                        ChannelKind::BipObex,
+                                                    );
+                                                    let _ = transport.send_acl_data(h, &req);
+                                                }
+                                            }
+                                        }
+                                    }
                                     let playing = avrcp.meta.playing || avdtp.streaming;
-                                    publish_avrcp_meta(media_tx, &avrcp, playing);
+                                    publish_avrcp_meta(
+                                        media_tx,
+                                        &avrcp,
+                                        playing,
+                                        current_art_bytes.clone(),
+                                    );
                                 }
                                 if let Some(vol) = step.set_local_volume {
                                     let _ = volume_sync::set_system_volume_avrcp(vol);

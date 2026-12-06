@@ -87,6 +87,7 @@ fn main() {
     if bridge_mode {
         let mut cfg = AppConfig::load();
         cfg.start_on_boot = autostart::is_start_on_boot_enabled();
+        winusb_bt::audio_out::set_output_gain_db(cfg.output_gain_db);
         let state = Arc::new(Mutex::new(SharedState::new(cfg)));
         let hfp_tx = hfp::spawn_hfp_worker(state.clone());
         let native_tx = native_a2dp::spawn_native_a2dp_worker(state.clone(), hfp_tx.clone());
@@ -127,6 +128,7 @@ fn main() {
 
     let mut cfg = AppConfig::load();
     cfg.start_on_boot = autostart::is_start_on_boot_enabled();
+    winusb_bt::audio_out::set_output_gain_db(cfg.output_gain_db);
 
     let state = Arc::new(Mutex::new(SharedState::new(cfg)));
 

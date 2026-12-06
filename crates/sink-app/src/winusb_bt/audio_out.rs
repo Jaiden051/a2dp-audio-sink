@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -16,8 +16,20 @@ const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-0000-0010-8000-00aa00389b71
 const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
-// Normalize decoded phone A2DP loudness (-9 dB) to match typical Windows apps
-const A2DP_OUTPUT_GAIN: f32 = 0.35;
+// Default normalized gain (-9 dB ~= 0.3548) to match typical Windows apps
+static OUTPUT_GAIN_LINEAR_BITS: AtomicU32 = AtomicU32::new(0x3EB5_AA1C); // 0.3548134_f32.to_bits()
+
+pub fn db_to_linear_gain(db: f32) -> f32 {
+    10.0_f32.powf(db.clamp(-24.0, 6.0) / 20.0)
+}
+
+pub fn set_output_gain_db(db: f32) {
+    OUTPUT_GAIN_LINEAR_BITS.store(db_to_linear_gain(db).to_bits(), Ordering::Relaxed);
+}
+
+pub fn output_gain_linear() -> f32 {
+    f32::from_bits(OUTPUT_GAIN_LINEAR_BITS.load(Ordering::Relaxed))
+}
 
 pub struct WasapiPlayer {
     endpoint_id: String,
@@ -186,12 +198,12 @@ impl WasapiPlayer {
                     return false;
                 };
                 let chs = self.mix_channels as usize;
+                let gain = output_gain_linear();
                 if self.is_float && self.bits_per_sample == 32 {
                     let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut f32, to_write * chs);
                     for i in 0..to_write {
-                        let l = (resampled[(offset + i) * 2] * A2DP_OUTPUT_GAIN).clamp(-1.0, 1.0);
-                        let r =
-                            (resampled[(offset + i) * 2 + 1] * A2DP_OUTPUT_GAIN).clamp(-1.0, 1.0);
+                        let l = (resampled[(offset + i) * 2] * gain).clamp(-1.0, 1.0);
+                        let r = (resampled[(offset + i) * 2 + 1] * gain).clamp(-1.0, 1.0);
                         let base = i * chs;
                         if chs == 1 {
                             dst[base] = (l + r) * 0.5;
@@ -206,10 +218,10 @@ impl WasapiPlayer {
                 } else {
                     let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut i16, to_write * chs);
                     for i in 0..to_write {
-                        let l = ((resampled[(offset + i) * 2] * A2DP_OUTPUT_GAIN)
+                        let l = ((resampled[(offset + i) * 2] * gain)
                             .clamp(-1.0, 1.0)
                             * 32767.0) as i16;
-                        let r = ((resampled[(offset + i) * 2 + 1] * A2DP_OUTPUT_GAIN)
+                        let r = ((resampled[(offset + i) * 2 + 1] * gain)
                             .clamp(-1.0, 1.0)
                             * 32767.0) as i16;
                         let base = i * chs;
@@ -400,4 +412,18 @@ fn resample_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 #[allow(dead_code)]
 fn _check_wave_fmt_size() -> usize {
     std::mem::size_of::<WAVEFORMATEX>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_to_linear_gain_clamps_and_converts() {
+        assert!((db_to_linear_gain(-9.0) - 0.3548134).abs() < 1e-4);
+        assert!((db_to_linear_gain(0.0) - 1.0).abs() < 1e-6);
+        assert!((db_to_linear_gain(6.0) - 1.9952623).abs() < 1e-4);
+        assert!((db_to_linear_gain(20.0) - db_to_linear_gain(6.0)).abs() < 1e-6);
+        assert!((db_to_linear_gain(-50.0) - db_to_linear_gain(-24.0)).abs() < 1e-6);
+    }
 }

@@ -96,15 +96,21 @@ impl Default for DeviceConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub start_on_boot: bool,
+    pub output_gain_db: f32,
     pub last_selected_device_id: Option<String>,
     pub devices: HashMap<String, DeviceConfig>,
     pub winusb_link_keys: HashMap<String, String>,
+}
+
+pub fn clamp_output_gain_db(db: f32) -> f32 {
+    db.clamp(-24.0, 6.0)
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             start_on_boot: false,
+            output_gain_db: -9.0,
             last_selected_device_id: None,
             devices: HashMap::new(),
             winusb_link_keys: HashMap::new(),

@@ -5,6 +5,7 @@ pub struct AvrcpTrackMetadata {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub cover_art_handle: String,
     pub playing: bool,
 }
 
@@ -59,14 +60,16 @@ fn build_vendor_pdu(txn: u8, cr_bit: u8, ctype: u8, pdu_id: u8, params: &[u8]) -
     v
 }
 
-/// Build an AVRCP Vendor-Dependent GetElementAttributes (PDU 0x20) request for Title, Artist, Album.
+/// Build an AVRCP Vendor-Dependent GetElementAttributes (PDU 0x20) request for
+/// Title (1), Artist (2), Album (3), and Default Cover Art Handle (8).
 pub fn build_get_element_attributes(txn: u8) -> Vec<u8> {
-    let mut params = Vec::with_capacity(21);
+    let mut params = Vec::with_capacity(25);
     params.extend_from_slice(&[0u8; 8]); // Identifier = PLAYING (0)
-    params.push(3); // 3 attributes
+    params.push(4); // 4 attributes
     params.extend_from_slice(&1u32.to_be_bytes()); // Title
     params.extend_from_slice(&2u32.to_be_bytes()); // Artist
     params.extend_from_slice(&3u32.to_be_bytes()); // Album
+    params.extend_from_slice(&8u32.to_be_bytes()); // Default Cover Art (BIP Img-Handle)
     build_vendor_pdu(txn, 0x00, 0x01, 0x20, &params)
 }
 
@@ -84,6 +87,7 @@ pub fn parse_avrcp_response(pkt: &[u8], meta: &mut AvrcpTrackMetadata) -> bool {
     }
     let pdu_id = pkt[9];
     if pdu_id == 0x20 && pkt.len() >= 14 {
+        meta.cover_art_handle.clear();
         let num_attrs = pkt[13] as usize;
         let mut pos = 14usize;
         for _ in 0..num_attrs {
@@ -103,6 +107,7 @@ pub fn parse_avrcp_response(pkt: &[u8], meta: &mut AvrcpTrackMetadata) -> bool {
                 1 => meta.title = text,
                 2 => meta.artist = text,
                 3 => meta.album = text,
+                8 => meta.cover_art_handle = text.trim_matches('\0').trim().to_string(),
                 _ => {}
             }
         }
@@ -370,8 +375,26 @@ mod tests {
     fn get_element_attributes_length_matches_payload() {
         let pkt = build_get_element_attributes(2);
         let param_len = u16::from_be_bytes([pkt[11], pkt[12]]) as usize;
-        assert_eq!(param_len, 21);
+        assert_eq!(param_len, 25);
         assert_eq!(pkt.len(), 13 + param_len);
+    }
+
+    #[test]
+    fn parses_cover_art_handle_attribute() {
+        let mut params = vec![2u8];
+        params.extend_from_slice(&1u32.to_be_bytes());
+        params.extend_from_slice(&0x006Au16.to_be_bytes());
+        params.extend_from_slice(&5u16.to_be_bytes());
+        params.extend_from_slice(b"Track");
+        params.extend_from_slice(&8u32.to_be_bytes());
+        params.extend_from_slice(&0x006Au16.to_be_bytes());
+        params.extend_from_slice(&7u16.to_be_bytes());
+        params.extend_from_slice(b"1000004");
+        let rsp = build_vendor_pdu(3, 0x02, 0x0C, 0x20, &params);
+        let mut meta = AvrcpTrackMetadata::default();
+        assert!(parse_avrcp_response(&rsp, &mut meta));
+        assert_eq!(meta.title, "Track");
+        assert_eq!(meta.cover_art_handle, "1000004");
     }
 
     #[test]
