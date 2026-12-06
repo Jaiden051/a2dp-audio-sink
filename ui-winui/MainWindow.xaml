@@ -606,7 +606,7 @@
                                     TextWrapping="Wrap" />
                                 <TextBlock
                                     x:Name="VersionText"
-                                    Text="Version 0.3.0"
+                                    Text="Version 0.3.1"
                                     Style="{StaticResource CaptionTextBlockStyle}"
                                     Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                             </StackPanel>

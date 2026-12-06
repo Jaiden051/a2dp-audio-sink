@@ -31,6 +31,11 @@ A lightweight, fast Windows 11 system tray utility built with a **WinUI 3 Fluent
 - **Optional Call Microphone Passthrough (HFP)**:
   - Per-device toggle to route your PC microphone to phone calls via Windows' Hands-Free Profile (`PhoneLineTransportDevice`), enabled via optional Sparse Package registration in the installer.
 
+## What's New in v0.3.1
+
+- **Restored Keyboard Media Keys & Windows Quick Settings SMTC**: Added a hidden top-level Win32 SMTC host window (`bridge-smtc-hwnd`) inside `a2dp-audio-sink-core.exe --bridge` and filtered out own-process SMTC sessions so hardware media keys (`Play/Pause`, `Next`, `Prev`) and the Windows 11 Quick Settings media tile work natively in WinUI 3 mode.
+- **Desktop & Taskbar Icon Cache Fix**: Wrote `bt_bridge_icon.ico`, refreshed Explorer via `SHChangeNotify`, updated existing Desktop shortcuts on silent upgrades, and explicitly applied Win32 `WM_SETICON` (`ICON_BIG` / `ICON_SMALL`) in `MainWindow` so the new **Hi-Res Node** icon updates immediately on upgrade.
+
 ## What's New in v0.3.0
 
 - **Rebranded to BT Bridge**: New **Hi-Res Node** icon design (`icon.svg` / `icon.png` / `icon.ico` + emerald active-link badge in `icon_connected.ico`), updated Bluetooth advertising name (`BT Bridge`), Start Menu / Desktop shortcuts, and installer branding (existing `%APPDATA%\A2DPAudioSink` config and pairing link keys are preserved).

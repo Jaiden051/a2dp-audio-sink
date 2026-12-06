@@ -6,7 +6,7 @@ namespace A2dpAudioSink.UI.Models;
 public sealed class BridgeState
 {
     [JsonPropertyName("version")]
-    public string Version { get; set; } = "0.3.0";
+    public string Version { get; set; } = "0.3.1";
 
     [JsonPropertyName("selectedDeviceId")]
     public string? SelectedDeviceId { get; set; }

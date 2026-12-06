@@ -8,7 +8,7 @@
   <Identity
     Name="Jaiden051.A2DPAudioSink"
     Publisher="CN=Jaiden051"
-    Version="0.3.0.0" />
+    Version="0.3.1.0" />
   <Properties>
     <DisplayName>BT Bridge</DisplayName>
     <PublisherDisplayName>Jaiden051</PublisherDisplayName>
