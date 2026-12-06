@@ -8,6 +8,29 @@ ts is all vibecoded btw
 
 A lightweight, fast Windows 11 system tray utility built with a **WinUI 3 Fluent Design** frontend and a **Rust** Bluetooth audio backend that turns your PC into a Hi-Res Bluetooth A2DP receiver — **no helper app required on your phone**.
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshots/devices-audio.png" alt="BT Bridge Devices & Audio view with live AVRCP 1.6 album art and LDAC streaming" width="760" />
+  <br />
+  <sub><b>Devices &amp; Audio</b> — Live AVRCP 1.6 Cover Art, fast media controls, hybrid stack selection, and Sony LDAC negotiation</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/hardware-system.png" alt="BT Bridge Hardware & System settings with Mica backdrop and Audio Output Gain slider" width="100%" />
+      <br />
+      <sub><b>Hardware &amp; System</b> — WinUSB dongle management, Windows Light/Dark theme + Mica/Acrylic backdrops, and live Audio Output Gain</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/debug-status.png" alt="BT Bridge Debug & Status page showing 990 kbps 96 kHz LDAC telemetry and live event log" width="100%" />
+      <br />
+      <sub><b>Debug &amp; Status</b> — Real-time LDAC 990 kbps / 96 kHz telemetry, peak meter, sync health, and live session log</sub>
+    </td>
+  </tr>
+</table>
+
 ## Features
 
 - **Bidirectional Connection (PC ↔ Phone)**:
