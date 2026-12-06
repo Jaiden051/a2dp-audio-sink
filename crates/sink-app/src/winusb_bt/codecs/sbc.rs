@@ -107,6 +107,11 @@ impl SbcDecoder {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.v = [[0.0; 160]; 2];
+        self.offset = [0; 2];
+    }
+
     /// Decode an A2DP media payload (1-byte A2DP SBC header + 1..N SBC frames) into interleaved f32 stereo PCM + sample rate.
     pub fn decode_a2dp_payload(&mut self, payload: &[u8]) -> Result<(Vec<f32>, u32), String> {
         if payload.len() < 5 {
@@ -232,11 +237,12 @@ impl SbcDecoder {
         self.offset[ch] = off;
 
         let m = subbands * 2;
+        let half_sb = (subbands / 2) as f32;
         for k in 0..m {
             let mut sum = 0.0f32;
-            let angle_base = std::f32::consts::PI * ((k as f32) + 0.5) / (subbands as f32);
+            let factor = std::f32::consts::PI * ((k as f32) + half_sb) / (subbands as f32);
             for i in 0..subbands {
-                let c = (angle_base * ((i as f32) + 0.5) * 0.5).cos();
+                let c = (((i as f32) + 0.5) * factor).cos();
                 sum += samples[i] * c;
             }
             self.v[ch][(off + k) % v_len] = sum;

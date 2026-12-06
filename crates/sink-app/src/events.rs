@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, BackendKind, PreferredCodec};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -37,6 +37,7 @@ pub struct DiscoveredDevice {
     pub container_id: String,
     pub is_present: bool,
     pub status: ConnectionStatus,
+    pub connected_via_winusb: bool,
     pub active_codec: String,
     pub hfp_status: String,
     pub audio_signal_active: bool,
@@ -60,6 +61,7 @@ pub struct DongleInfo {
     pub description: String,
     pub active_codec: String,
     pub synced_volume_pct: Option<u8>,
+    pub connected_mac: Option<String>,
 }
 
 impl Default for DongleInfo {
@@ -69,6 +71,7 @@ impl Default for DongleInfo {
             description: String::from("No WinUSB Bluetooth dongle detected"),
             active_codec: String::from("None"),
             synced_volume_pct: None,
+            connected_mac: None,
         }
     }
 }
@@ -112,29 +115,47 @@ impl SharedState {
     }
 
     pub fn ordered_devices(&self) -> Vec<DiscoveredDevice> {
-        let mut list: Vec<DiscoveredDevice> = self.devices.values().cloned().collect();
-        // Include saved WinUSB-only or offline devices so user can still edit codec prefs
-        for (id, cfg) in &self.config.devices {
-            if !self.devices.contains_key(id) {
-                list.push(DiscoveredDevice {
-                    id: cfg.id.clone(),
-                    name: cfg.name.clone(),
-                    mac_address: cfg.mac_address.clone(),
-                    container_id: String::new(),
-                    is_present: false,
-                    status: ConnectionStatus::Disconnected,
-                    active_codec: match cfg.backend {
-                        BackendKind::WindowsNative => "SBC (Native)".into(),
-                        BackendKind::WinUsbDongle => cfg.preferred_codec.label().into(),
-                    },
-                    hfp_status: if cfg.mic_passthrough_hfp {
-                        "Standby".into()
-                    } else {
-                        "Off".into()
-                    },
-                    audio_signal_active: false,
-                });
+        let mut seen_macs: HashSet<String> = HashSet::new();
+        let mut list: Vec<DiscoveredDevice> = Vec::with_capacity(self.devices.len());
+        for d in self.devices.values() {
+            let norm = d.mac_address.trim().to_ascii_uppercase();
+            if !norm.is_empty() {
+                seen_macs.insert(norm);
             }
+            list.push(d.clone());
+        }
+        // Include saved WinUSB-only or offline devices so user can still edit codec prefs,
+        // deduplicating against live devices by MAC address.
+        let mut saved: Vec<(&String, &crate::config::DeviceConfig)> =
+            self.config.devices.iter().collect();
+        saved.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, cfg) in saved {
+            if self.devices.contains_key(id) {
+                continue;
+            }
+            let norm = cfg.mac_address.trim().to_ascii_uppercase();
+            if !norm.is_empty() && !seen_macs.insert(norm) {
+                continue;
+            }
+            list.push(DiscoveredDevice {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
+                mac_address: cfg.mac_address.clone(),
+                container_id: String::new(),
+                is_present: false,
+                status: ConnectionStatus::Disconnected,
+                connected_via_winusb: false,
+                active_codec: match cfg.backend {
+                    BackendKind::WindowsNative => "SBC (Native)".into(),
+                    BackendKind::WinUsbDongle => cfg.preferred_codec.label().into(),
+                },
+                hfp_status: if cfg.mic_passthrough_hfp {
+                    "Standby".into()
+                } else {
+                    "Off".into()
+                },
+                audio_signal_active: false,
+            });
         }
         list.sort_by(|a, b| {
             let ac = a.status == ConnectionStatus::Connected;
@@ -220,7 +241,70 @@ pub enum WinUsbCommand {
         sync_volume: bool,
     },
     RescanDongle,
+    RestartAudio,
     SetVolumeSync(bool),
     DisconnectAll,
     SendAvrcpPassThrough(u8),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+
+    #[test]
+    fn ordered_devices_deduplicates_by_mac_preferring_live_entry() {
+        let mut cfg = AppConfig::default();
+        cfg.devices.insert(
+            "old-pnp-id".into(),
+            DeviceConfig {
+                id: "old-pnp-id".into(),
+                mac_address: "fc:6e:83:3f:da:01".into(),
+                name: "Fold8".into(),
+                ..Default::default()
+            },
+        );
+        cfg.devices.insert(
+            "new-pnp-id".into(),
+            DeviceConfig {
+                id: "new-pnp-id".into(),
+                mac_address: "FC:6E:83:3F:DA:01".into(),
+                name: "Fold8".into(),
+                ..Default::default()
+            },
+        );
+        cfg.devices.insert(
+            "offline-only-id".into(),
+            DeviceConfig {
+                id: "offline-only-id".into(),
+                mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                name: "Tablet".into(),
+                ..Default::default()
+            },
+        );
+
+        let mut st = SharedState::new(cfg);
+        st.devices.insert(
+            "new-pnp-id".into(),
+            DiscoveredDevice {
+                id: "new-pnp-id".into(),
+                name: "Fold8".into(),
+                mac_address: "FC:6E:83:3F:DA:01".into(),
+                container_id: String::new(),
+                is_present: true,
+                status: ConnectionStatus::Connected,
+                connected_via_winusb: true,
+                active_codec: "aptX (WinUSB)".into(),
+                hfp_status: "Off".into(),
+                audio_signal_active: true,
+            },
+        );
+
+        let ordered = st.ordered_devices();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].id, "new-pnp-id");
+        assert_eq!(ordered[0].status, ConnectionStatus::Connected);
+        assert_eq!(ordered[1].id, "offline-only-id");
+        assert_eq!(ordered[1].status, ConnectionStatus::Disconnected);
+    }
 }

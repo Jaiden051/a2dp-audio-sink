@@ -1,16 +1,24 @@
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
+    AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+
+const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-0000-0010-8000-00aa00389b71
+const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
 
 pub struct WasapiPlayer {
     audio_client: IAudioClient,
     render_client: IAudioRenderClient,
     mix_rate: u32,
     mix_channels: u16,
+    bits_per_sample: u16,
+    is_float: bool,
     buffer_frames: u32,
 }
 
@@ -33,6 +41,25 @@ impl WasapiPlayer {
                 .map_err(|e| format!("GetMixFormat failed: {e}"))?;
             let mix_rate = (*fmt_ptr).nSamplesPerSec;
             let mix_channels = (*fmt_ptr).nChannels;
+            let bits_per_sample = (*fmt_ptr).wBitsPerSample;
+            let fmt_tag = (*fmt_ptr).wFormatTag;
+            let is_float = if fmt_tag == WAVE_FORMAT_IEEE_FLOAT_TAG {
+                true
+            } else if fmt_tag == WAVE_FORMAT_EXTENSIBLE_TAG {
+                let ext = &*(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
+                ext.SubFormat.data1 == SUBTYPE_IEEE_FLOAT_DATA1 || bits_per_sample == 32
+            } else if fmt_tag == WAVE_FORMAT_PCM_TAG {
+                false
+            } else {
+                bits_per_sample == 32
+            };
+
+            if !((is_float && bits_per_sample == 32) || (!is_float && bits_per_sample == 16)) {
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                return Err(format!(
+                    "Unsupported WASAPI mix format: {mix_rate}Hz {mix_channels}ch {bits_per_sample}-bit tag=0x{fmt_tag:04X} float={is_float}"
+                ));
+            }
 
             // 100ms shared-mode buffer (1_000_000 100-ns units)
             let hns_buffer = 1_000_000i64;
@@ -66,9 +93,21 @@ impl WasapiPlayer {
                 render_client,
                 mix_rate,
                 mix_channels,
+                bits_per_sample,
+                is_float,
                 buffer_frames,
             })
         }
+    }
+
+    pub fn format_summary(&self) -> String {
+        format!(
+            "{}Hz {}ch {}-bit {}",
+            self.mix_rate,
+            self.mix_channels,
+            self.bits_per_sample,
+            if self.is_float { "float" } else { "pcm" }
+        )
     }
 
     pub fn write_interleaved_stereo(&self, pcm_lr: &[f32], src_rate: u32) {
@@ -99,21 +138,38 @@ impl WasapiPlayer {
                 wait_retries = 0;
                 let to_write = avail.min(frames_in - offset);
                 if let Ok(buf_ptr) = self.render_client.GetBuffer(to_write as u32) {
-                    let dst = std::slice::from_raw_parts_mut(
-                        buf_ptr as *mut f32,
-                        to_write * self.mix_channels as usize,
-                    );
-                    for i in 0..to_write {
-                        let l = resampled[(offset + i) * 2];
-                        let r = resampled[(offset + i) * 2 + 1];
-                        let base = i * self.mix_channels as usize;
-                        if self.mix_channels == 1 {
-                            dst[base] = (l + r) * 0.5;
-                        } else {
-                            dst[base] = l;
-                            dst[base + 1] = r;
-                            for c in 2..self.mix_channels as usize {
-                                dst[base + c] = 0.0;
+                    let chs = self.mix_channels as usize;
+                    if self.is_float && self.bits_per_sample == 32 {
+                        let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut f32, to_write * chs);
+                        for i in 0..to_write {
+                            let l = resampled[(offset + i) * 2];
+                            let r = resampled[(offset + i) * 2 + 1];
+                            let base = i * chs;
+                            if chs == 1 {
+                                dst[base] = (l + r) * 0.5;
+                            } else {
+                                dst[base] = l;
+                                dst[base + 1] = r;
+                                for c in 2..chs {
+                                    dst[base + c] = 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut i16, to_write * chs);
+                        for i in 0..to_write {
+                            let l = (resampled[(offset + i) * 2].clamp(-1.0, 1.0) * 32767.0) as i16;
+                            let r =
+                                (resampled[(offset + i) * 2 + 1].clamp(-1.0, 1.0) * 32767.0) as i16;
+                            let base = i * chs;
+                            if chs == 1 {
+                                dst[base] = ((l as i32 + r as i32) / 2) as i16;
+                            } else {
+                                dst[base] = l;
+                                dst[base + 1] = r;
+                                for c in 2..chs {
+                                    dst[base + c] = 0;
+                                }
                             }
                         }
                     }

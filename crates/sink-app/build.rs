@@ -12,11 +12,19 @@ fn main() {
 
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=third_party/freeaptx/freeaptx.c");
+    println!("cargo:rerun-if-changed=third_party/freeaptx/freeaptx.h");
     println!("cargo:rerun-if-changed={}", assets_dir.join("icon.ico").display());
     println!(
         "cargo:rerun-if-changed={}",
         assets_dir.join("icon_connected.ico").display()
     );
+
+    cc::Build::new()
+        .file("third_party/freeaptx/freeaptx.c")
+        .include("third_party/freeaptx")
+        .warnings(false)
+        .compile("freeaptx");
 
     embed_resource::compile("app.rc", embed_resource::NONE)
         .manifest_required()

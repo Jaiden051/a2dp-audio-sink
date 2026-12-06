@@ -23,7 +23,7 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
                 if contains_uuid16(body_params, 0x110E) || contains_uuid16(body_params, 0x110F) {
                     handles.push(0x0001_0002);
                 }
-                if contains_uuid16(body_params, 0x110C) {
+                if contains_uuid16(body_params, 0x110C) || contains_uuid16(body_params, 0x110E) {
                     handles.push(0x0001_0003);
                 }
             }
@@ -48,7 +48,7 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
             if all_services || contains_uuid16(pattern, 0x110E) || contains_uuid16(pattern, 0x110F) {
                 attr_list.extend_from_slice(&build_avrcp_ct_record());
             }
-            if all_services || contains_uuid16(pattern, 0x110C) {
+            if all_services || contains_uuid16(pattern, 0x110C) || contains_uuid16(pattern, 0x110E) {
                 attr_list.extend_from_slice(&build_avrcp_tg_record());
             }
             let seq = wrap_seq(&attr_list);
@@ -259,5 +259,25 @@ mod tests {
         assert!(attr_rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x01]));
         assert!(attr_rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x02]));
         assert!(attr_rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
+    }
+
+    #[test]
+    fn sdp_avrcp_uuid_returns_both_ct_and_tg_category2() {
+        let search = [0x02, 0x00, 0x07, 0x00, 0x05, 0x35, 0x03, 0x19, 0x11, 0x0E];
+        let srsp = handle_sdp_request(&search).expect("search 0x110E");
+        assert_eq!(u16::from_be_bytes([srsp[5], srsp[6]]), 2);
+        assert!(srsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x02]));
+        assert!(srsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
+
+        let attr = [
+            0x06, 0x00, 0x08, 0x00, 0x0B, 0x35, 0x03, 0x19, 0x11, 0x0E, 0xFF, 0xFF, 0x35, 0x03,
+            0x09, 0x00, 0x00,
+        ];
+        let arsp = handle_sdp_request(&attr).expect("attr 0x110E");
+        assert!(arsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x02]));
+        assert!(arsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
+        assert!(arsp
+            .windows(6)
+            .any(|w| w == [0x09, 0x03, 0x11, 0x09, 0x00, 0x02]));
     }
 }

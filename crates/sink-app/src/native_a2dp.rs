@@ -232,6 +232,9 @@ fn worker_loop(
                                     .unwrap_or(false);
                                 let mut dev_info = None;
                                 if let Some(dev) = g.devices.get_mut(&id) {
+                                    if dev.connected_via_winusb {
+                                        continue;
+                                    }
                                     dev.status = ConnectionStatus::Connected;
                                     dev.active_codec = String::from("SBC (Native)");
                                     dev_info = Some((dev.name.clone(), dev.mac_address.clone()));
@@ -273,6 +276,9 @@ fn worker_loop(
                                 .map(|c| c.allow_incoming)
                                 .unwrap_or(true);
                             if let Some(dev) = g.devices.get_mut(&id) {
+                                if dev.connected_via_winusb {
+                                    continue;
+                                }
                                 dev.status = if allow_in && active_conns.contains_key(&id) {
                                     ConnectionStatus::Listening
                                 } else {
@@ -479,20 +485,57 @@ fn handle_device_seen(
     let (name, mac, container_id, _bt_conn) = query_device_metadata(id);
     {
         let mut g = state.lock().unwrap();
+        // Migrate saved preferences from any older PnP instance ID sharing the same MAC address.
+        if !mac.is_empty() && !g.config.devices.contains_key(id) {
+            let stale_keys: Vec<String> = g
+                .config
+                .devices
+                .iter()
+                .filter(|(k, c)| k.as_str() != id && c.mac_address.eq_ignore_ascii_case(&mac))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut migrated = None;
+            for k in stale_keys {
+                if let Some(old_cfg) = g.config.devices.remove(&k) {
+                    if migrated.is_none() {
+                        migrated = Some(old_cfg);
+                    }
+                }
+                g.devices.remove(&k);
+            }
+            if let Some(mut m) = migrated {
+                m.id = id.to_string();
+                m.mac_address = mac.clone();
+                if !name.is_empty() {
+                    m.name = name.clone();
+                }
+                g.config.devices.insert(id.to_string(), m);
+            }
+        }
+
+        let winusb_matched = g
+            .dongle
+            .connected_mac
+            .as_ref()
+            .is_some_and(|m| !mac.is_empty() && m.eq_ignore_ascii_case(&mac));
         let saved_backend = g
             .config
             .devices
             .get(id)
             .map(|c| c.backend)
             .unwrap_or(BackendKind::WindowsNative);
-        let saved_codec_label = match saved_backend {
-            BackendKind::WindowsNative => String::from("SBC (Native)"),
-            BackendKind::WinUsbDongle => g
-                .config
-                .devices
-                .get(id)
-                .map(|c| c.preferred_codec.label().to_string())
-                .unwrap_or_else(|| String::from("Auto")),
+        let saved_codec_label = if winusb_matched {
+            format!("{} (WinUSB)", g.dongle.active_codec)
+        } else {
+            match saved_backend {
+                BackendKind::WindowsNative => String::from("SBC (Native)"),
+                BackendKind::WinUsbDongle => g
+                    .config
+                    .devices
+                    .get(id)
+                    .map(|c| c.preferred_codec.label().to_string())
+                    .unwrap_or_else(|| String::from("Auto")),
+            }
         };
         g.config.get_or_insert_device(id, &name, &mac);
         let _ = g.config.save();
@@ -506,7 +549,12 @@ fn handle_device_seen(
                 mac_address: mac.clone(),
                 container_id: container_id.clone(),
                 is_present: true,
-                status: ConnectionStatus::Disconnected,
+                status: if winusb_matched {
+                    ConnectionStatus::Connected
+                } else {
+                    ConnectionStatus::Disconnected
+                },
+                connected_via_winusb: winusb_matched,
                 active_codec: saved_codec_label,
                 hfp_status: String::from("Off"),
                 audio_signal_active: false,
@@ -596,15 +644,22 @@ fn apply_policy_for_device(
         return;
     }
 
-    let (backend, allow_incoming, auto_connect) = {
+    let (backend, allow_incoming, auto_connect, via_winusb) = {
         let g = state.lock().unwrap();
+        let via_winusb = g.devices.get(id).is_some_and(|d| {
+            d.connected_via_winusb
+                || g.dongle
+                    .connected_mac
+                    .as_ref()
+                    .is_some_and(|m| !d.mac_address.is_empty() && m.eq_ignore_ascii_case(&d.mac_address))
+        });
         match g.config.devices.get(id) {
-            Some(c) => (c.backend, c.allow_incoming, c.auto_connect),
-            None => (BackendKind::WindowsNative, true, false),
+            Some(c) => (c.backend, c.allow_incoming, c.auto_connect, via_winusb),
+            None => (BackendKind::WindowsNative, true, false, via_winusb),
         }
     };
 
-    if backend != BackendKind::WindowsNative {
+    if backend != BackendKind::WindowsNative || via_winusb {
         opened_by_app.remove(id);
         if let Some(mc) = active_conns.remove(id) {
             close_managed(mc);
@@ -838,12 +893,17 @@ fn reconcile_all_devices(
     int_tx: &Sender<InternalEvent>,
     hfp_tx: &Sender<HfpCommand>,
 ) {
-    let snapshot: Vec<(String, String, String, BackendKind, bool, ConnectionStatus, bool)> = {
+    let snapshot: Vec<(String, String, String, BackendKind, bool, ConnectionStatus, bool, bool)> = {
         let g = state.lock().unwrap();
+        let winusb_mac = g.dongle.connected_mac.clone();
         g.devices
             .values()
             .filter_map(|d| {
                 let cfg = g.config.devices.get(&d.id)?;
+                let via_winusb = d.connected_via_winusb
+                    || winusb_mac
+                        .as_ref()
+                        .is_some_and(|m| !d.mac_address.is_empty() && m.eq_ignore_ascii_case(&d.mac_address));
                 Some((
                     d.id.clone(),
                     d.name.clone(),
@@ -852,14 +912,15 @@ fn reconcile_all_devices(
                     cfg.allow_incoming,
                     d.status,
                     d.audio_signal_active,
+                    via_winusb,
                 ))
             })
             .collect()
     };
 
     let mut changed = false;
-    for (id, name, mac, backend, allow_incoming, cur_status, cur_sig) in snapshot {
-        if backend != BackendKind::WindowsNative || cooldowns.contains_key(&id) {
+    for (id, name, mac, backend, allow_incoming, cur_status, cur_sig, via_winusb) in snapshot {
+        if backend != BackendKind::WindowsNative || cooldowns.contains_key(&id) || via_winusb {
             continue;
         }
         let bt_conn = is_bt_device_connected(&id);

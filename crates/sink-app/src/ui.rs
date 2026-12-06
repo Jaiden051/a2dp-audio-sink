@@ -387,7 +387,7 @@ pub fn run_ui_loop(
         let ctrl_chk_sync_vol = make_child(
             hwnd,
             "BUTTON",
-            "Sync PC & Phone Volume (AVRCP)",
+            "Sync PC && Phone Volume (AVRCP)",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             0,
             268,
@@ -411,7 +411,7 @@ pub fn run_ui_loop(
         let _ = make_child(hwnd, "BUTTON", "Next >|", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 324, 354, 85, 26, ID_BTN_NEXT, font_regular);
 
         // System / Bottom bar
-        let _ = make_child(hwnd, "STATIC", "System & Codec Hardware", 0, 0, 16, 414, 250, 20, 0, font_bold);
+        let _ = make_child(hwnd, "STATIC", "System && Codec Hardware", 0, 0, 16, 414, 250, 20, 0, font_bold);
         let ctrl_chk_autostart = make_child(
             hwnd,
             "BUTTON",
@@ -613,7 +613,7 @@ fn refresh_ui(hwnd: HWND) {
             );
 
             if let Some(d) = dev {
-                let codec_note = if cfg.backend == BackendKind::WindowsNative {
+                let codec_note = if cfg.backend == BackendKind::WindowsNative && !d.connected_via_winusb {
                     "SBC (Native Stack)"
                 } else {
                     d.active_codec.as_str()
@@ -905,16 +905,28 @@ unsafe extern "system" fn wnd_proc(
                         let _ = ctx.hfp_tx.send(HfpCommand::DisconnectAll);
                     }
                     x if x == ID_BTN_RESTART_AUDIO as usize || x == CMD_RESTART_AUDIO => {
-                        let target = ctx.mut_state.borrow().selected_device_id.clone().or_else(|| {
-                            ctx.state
-                                .lock()
-                                .unwrap()
-                                .devices
-                                .values()
-                                .find(|d| d.status == ConnectionStatus::Connected)
-                                .map(|d| d.id.clone())
-                        });
-                        if let Some(sel_id) = target {
+                        let selected = ctx.mut_state.borrow().selected_device_id.clone();
+                        let (use_winusb, target_id) = {
+                            let g = ctx.state.lock().unwrap();
+                            let tid = selected.or_else(|| {
+                                g.devices
+                                    .values()
+                                    .find(|d| d.status == ConnectionStatus::Connected)
+                                    .map(|d| d.id.clone())
+                            });
+                            let via_winusb = g.dongle.connected_mac.is_some()
+                                || tid.as_ref().is_some_and(|id| {
+                                    g.devices.get(id).is_some_and(|d| d.connected_via_winusb)
+                                        || g.config
+                                            .devices
+                                            .get(id)
+                                            .is_some_and(|c| c.backend == BackendKind::WinUsbDongle)
+                                });
+                            (via_winusb, tid)
+                        };
+                        if use_winusb {
+                            let _ = ctx.winusb_tx.send(WinUsbCommand::RestartAudio);
+                        } else if let Some(sel_id) = target_id {
                             let _ = ctx.native_tx.send(NativeCommand::RestartAudio(sel_id));
                         }
                     }

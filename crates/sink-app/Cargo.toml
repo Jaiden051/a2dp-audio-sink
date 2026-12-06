@@ -47,5 +47,6 @@ windows = { version = "0.58", features = [
 ] }
 
 [build-dependencies]
+cc = "1"
 embed-resource = "3.0"
 icon-gen = { path = "../icon-gen" }

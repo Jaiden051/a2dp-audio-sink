@@ -172,7 +172,9 @@ fn worker_loop(
             WinUsbCommand::DisconnectAll => {
                 refresh_dongle_status(&state);
             }
-            WinUsbCommand::SendAvrcpPassThrough(_) | WinUsbCommand::SetVolumeSync(_) => {}
+            WinUsbCommand::SendAvrcpPassThrough(_)
+            | WinUsbCommand::SetVolumeSync(_)
+            | WinUsbCommand::RestartAudio => {}
         }
     }
 }
@@ -626,6 +628,9 @@ fn mark_peer_connected(
     codec_label: &str,
 ) -> String {
     let mut g = state.lock().unwrap();
+    g.dongle.connected_mac = Some(peer_mac.to_uppercase());
+    g.dongle.active_codec = codec_label.to_string();
+
     let matched_id = target_dev_id.cloned().or_else(|| {
         g.devices
             .iter()
@@ -636,6 +641,7 @@ fn mark_peer_connected(
     if let Some(did) = matched_id {
         if let Some(d) = g.devices.get_mut(&did) {
             d.status = ConnectionStatus::Connected;
+            d.connected_via_winusb = true;
             d.active_codec = format!("{codec_label} (WinUSB)");
         }
         return did;
@@ -645,9 +651,9 @@ fn mark_peer_connected(
     let name = g
         .config
         .devices
-        .get(&synth_id)
+        .values()
+        .find(|c| c.mac_address.eq_ignore_ascii_case(peer_mac) && !c.name.is_empty())
         .map(|c| c.name.clone())
-        .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Bluetooth Device ({peer_mac})"));
     g.devices.insert(
         synth_id.clone(),
@@ -658,6 +664,7 @@ fn mark_peer_connected(
             container_id: String::new(),
             is_present: true,
             status: ConnectionStatus::Connected,
+            connected_via_winusb: true,
             active_codec: format!("{codec_label} (WinUSB)"),
             hfp_status: String::from("Off"),
             audio_signal_active: false,
@@ -669,10 +676,14 @@ fn mark_peer_connected(
 fn mark_peer_disconnected(state: &AppStateHandle, dev_id: Option<&str>) {
     let mut g = state.lock().unwrap();
     g.dongle.synced_volume_pct = None;
+    g.dongle.connected_mac = None;
+    g.dongle.active_codec = String::from("None");
     if let Some(did) = dev_id {
         if let Some(d) = g.devices.get_mut(did) {
             d.status = ConnectionStatus::Disconnected;
+            d.connected_via_winusb = false;
             d.audio_signal_active = false;
+            d.active_codec = String::from("SBC (Native)");
         }
     }
 }
@@ -799,7 +810,16 @@ fn run_winusb_session(
     let cmd_q = Arc::new(AsyncWakeQueue::<SessionEvent>::new());
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    let player = WasapiPlayer::open_default().ok();
+    let mut player = match WasapiPlayer::open_default() {
+        Ok(p) => {
+            logger.line(&format!("WASAPI audio output ready: {}", p.format_summary()));
+            Some(p)
+        }
+        Err(e) => {
+            logger.line(&format!("WASAPI open_default FAILED: {e}"));
+            None
+        }
+    };
     let mut l2cap = L2capMux::new();
     let mut reassembler = AclReassembler::default();
     let mut avdtp = AvdtpSession::new(preferred_codec);
@@ -819,6 +839,7 @@ fn run_winusb_session(
     let mut last_remote_vol_applied = Instant::now() - Duration::from_secs(2);
     let mut passthrough_txn: u8 = 0;
     let mut last_streaming = false;
+    let mut media_pkt_count: u64 = 0;
     let mut next_cmd: Option<WinUsbCommand> = None;
 
     std::thread::scope(|scope| {
@@ -869,6 +890,35 @@ fn run_winusb_session(
 
             match ev {
                 SessionEvent::Cmd(c) => {
+                    if matches!(c, WinUsbCommand::RestartAudio) {
+                        drop(player.take());
+                        sbc_dec.reset();
+                        aptx_dec.reset();
+                        aptx_hd_dec.reset();
+                        aac_dec.reset();
+                        media_pkt_count = 0;
+                        player = match WasapiPlayer::open_default() {
+                            Ok(p) => {
+                                let msg = format!("WinUSB WASAPI restarted ({})", p.format_summary());
+                                logger.line(&msg);
+                                let mut g = state.lock().unwrap();
+                                g.status_banner = msg;
+                                drop(g);
+                                notify_ui(state);
+                                Some(p)
+                            }
+                            Err(e) => {
+                                let msg = format!("WinUSB WASAPI restart failed: {e}");
+                                logger.line(&msg);
+                                let mut g = state.lock().unwrap();
+                                g.status_banner = msg;
+                                drop(g);
+                                notify_ui(state);
+                                None
+                            }
+                        };
+                        continue;
+                    }
                     match handle_session_cmd(
                         c,
                         &transport,
@@ -1011,6 +1061,10 @@ fn run_winusb_session(
                             l2cap = L2capMux::new();
                             reassembler = AclReassembler::default();
                             avdtp = AvdtpSession::new(preferred_codec);
+                            sbc_dec.reset();
+                            aptx_dec.reset();
+                            aptx_hd_dec.reset();
+                            aac_dec.reset();
                             avrcp = AvrcpEngine::new(
                                 avrcp.sync_volume,
                                 volume_sync::get_system_volume_avrcp().unwrap_or(64),
@@ -1018,6 +1072,7 @@ fn run_winusb_session(
                             avctp_initialized = false;
                             outbound_l2cap_started = false;
                             last_streaming = false;
+                            media_pkt_count = 0;
                             clear_avrcp_meta(media_tx);
                             mark_peer_disconnected(state, active_dev_id.as_deref());
 
@@ -1185,9 +1240,10 @@ fn run_winusb_session(
                             ChannelKind::Sdp => {
                                 if let Some(rsp) = sdp::handle_sdp_request(&payload) {
                                     logger.line(&format!(
-                                        "SDP req pdu=0x{:02X} len={} -> rsp len={}",
+                                        "SDP req pdu=0x{:02X} len={} [{}] -> rsp len={}",
                                         payload.first().copied().unwrap_or(0),
                                         payload.len(),
+                                        fmt_hex_prefix(&payload, 32),
                                         rsp.len()
                                     ));
                                     let _ = transport.send_acl_data(
@@ -1246,37 +1302,57 @@ fn run_winusb_session(
                                 }
                             }
                             ChannelKind::AvdtpMedia => {
-                                if let Some(ref p) = player {
-                                    match avdtp.active_codec {
-                                        NegotiatedCodec::Aptx => {
-                                            let pcm = aptx_dec.decode_payload(&payload);
-                                            p.write_interleaved_stereo(&pcm, avdtp.sample_rate);
-                                        }
-                                        NegotiatedCodec::Sbc => {
-                                            if let Some(media_bytes) = strip_rtp_header(&payload) {
-                                                if let Ok((pcm, sr)) =
-                                                    sbc_dec.decode_a2dp_payload(media_bytes)
-                                                {
-                                                    p.write_interleaved_stereo(&pcm, sr);
-                                                }
-                                            }
-                                        }
-                                        NegotiatedCodec::AptxHd => {
-                                            if let Some(media_bytes) = strip_rtp_header(&payload) {
-                                                let pcm = aptx_hd_dec.decode_payload(media_bytes);
-                                                p.write_interleaved_stereo(&pcm, avdtp.sample_rate);
-                                            }
-                                        }
-                                        NegotiatedCodec::Aac => {
-                                            if let Some(media_bytes) = strip_rtp_header(&payload) {
-                                                if let Ok((pcm, sr)) =
-                                                    aac_dec.decode_latm_payload(media_bytes)
-                                                {
-                                                    p.write_interleaved_stereo(&pcm, sr);
-                                                }
-                                            }
+                                media_pkt_count += 1;
+                                let (pcm, out_rate) = match avdtp.active_codec {
+                                    NegotiatedCodec::Aptx => {
+                                        (aptx_dec.decode_payload(&payload), avdtp.sample_rate)
+                                    }
+                                    NegotiatedCodec::Sbc => {
+                                        if let Some(media_bytes) = strip_rtp_header(&payload) {
+                                            sbc_dec
+                                                .decode_a2dp_payload(media_bytes)
+                                                .unwrap_or((Vec::new(), avdtp.sample_rate))
+                                        } else {
+                                            (Vec::new(), avdtp.sample_rate)
                                         }
                                     }
+                                    NegotiatedCodec::AptxHd => {
+                                        if let Some(media_bytes) = strip_rtp_header(&payload) {
+                                            (
+                                                aptx_hd_dec.decode_payload(media_bytes),
+                                                avdtp.sample_rate,
+                                            )
+                                        } else {
+                                            (Vec::new(), avdtp.sample_rate)
+                                        }
+                                    }
+                                    NegotiatedCodec::Aac => {
+                                        if let Some(media_bytes) = strip_rtp_header(&payload) {
+                                            aac_dec
+                                                .decode_latm_payload(media_bytes)
+                                                .unwrap_or((Vec::new(), avdtp.sample_rate))
+                                        } else {
+                                            (Vec::new(), avdtp.sample_rate)
+                                        }
+                                    }
+                                };
+                                if media_pkt_count == 1
+                                    || media_pkt_count == 10
+                                    || media_pkt_count == 50
+                                    || media_pkt_count % 500 == 0
+                                {
+                                    let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                                    logger.line(&format!(
+                                        "Media pkt #{media_pkt_count}: codec={} raw={} samples={} sr={} peak={peak:.4} player={}",
+                                        avdtp.active_codec.label(),
+                                        payload.len(),
+                                        pcm.len(),
+                                        out_rate,
+                                        player.is_some()
+                                    ));
+                                }
+                                if let Some(ref p) = player {
+                                    p.write_interleaved_stereo(&pcm, out_rate);
                                 }
                             }
                             ChannelKind::Avctp => {
@@ -1380,6 +1456,6 @@ fn handle_session_cmd(
             notify_ui(state);
             CmdOutcome::Continue
         }
-        WinUsbCommand::RescanDongle => CmdOutcome::Continue,
+        WinUsbCommand::RescanDongle | WinUsbCommand::RestartAudio => CmdOutcome::Continue,
     }
 }

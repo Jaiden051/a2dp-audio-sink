@@ -6,6 +6,7 @@ version = 4
 name = "a2dp-audio-sink"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "embed-resource",
  "futures-lite",
  "icon-gen",

@@ -28,6 +28,12 @@ impl AacDecoder {
         }
     }
 
+    pub fn reset(&mut self) {
+        if let Some(ref mut dec) = self.decoder {
+            dec.reset();
+        }
+    }
+
     pub fn decode_latm_payload(&mut self, payload: &[u8]) -> Result<(Vec<f32>, u32), String> {
         let Some(ref mut dec) = self.decoder else {
             return Err("Symphonia AAC decoder unavailable".into());
