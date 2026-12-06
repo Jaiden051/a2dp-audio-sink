@@ -34,23 +34,24 @@
             PaneDisplayMode="Left"
             IsPaneOpen="True"
             OpenPaneLength="210"
-            IsPaneToggleButtonVisible="False"
+            CompactPaneLength="48"
+            IsPaneToggleButtonVisible="True"
             IsSettingsVisible="False"
             IsBackButtonVisible="Collapsed"
             SelectionChanged="RootNav_SelectionChanged">
 
             <NavigationView.MenuItems>
-                <NavigationViewItem Content="Devices &amp; Audio" Tag="devices" IsSelected="True">
+                <NavigationViewItem Content="Devices &amp; Audio" Tag="devices" ToolTipService.ToolTip="Devices &amp; Audio" IsSelected="True">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE702;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Hardware &amp; System" Tag="system">
+                <NavigationViewItem Content="Hardware &amp; System" Tag="system" ToolTipService.ToolTip="Hardware &amp; System">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE7F4;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Debug &amp; Status" Tag="debug">
+                <NavigationViewItem Content="Debug &amp; Status" Tag="debug" ToolTipService.ToolTip="Debug &amp; Status">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE9D9;" />
                     </NavigationViewItem.Icon>

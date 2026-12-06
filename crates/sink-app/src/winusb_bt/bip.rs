@@ -23,6 +23,7 @@ pub enum BipState {
 #[derive(Debug, Clone, Default)]
 pub struct BipStepResult {
     pub outbound: Vec<Vec<u8>>,
+    pub just_connected: bool,
     pub completed_art: Option<(String, Vec<u8>)>,
     pub log: Option<String>,
 }
@@ -278,6 +279,7 @@ impl BipCoverArtClient {
                     let conn_id = parse_obex_connection_id(&pkt[7..]);
                     self.conn_id = conn_id;
                     self.state = BipState::Connected;
+                    res.just_connected = true;
                     res.log = Some(format!("BIP OBEX connected (conn_id={conn_id:?})"));
                     if self.pending_handle.is_some() {
                         res.outbound.extend(self.begin_pending_get());
@@ -511,6 +513,7 @@ mod tests {
         ];
         let pdu1 = client.wrap_raw_for_test(0x0000, &obex_conn_rsp);
         let r1 = client.on_ertm_pdu(&pdu1);
+        assert!(r1.just_connected);
         assert_eq!(client.state, BipState::FetchingThumb);
         // Should emit RR S-frame + initial OBEX GET I-frame
         assert_eq!(r1.outbound.len(), 2);

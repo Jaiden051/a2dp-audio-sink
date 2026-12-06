@@ -158,6 +158,11 @@ impl AvrcpEngine {
         ]
     }
 
+    pub fn request_element_attributes(&mut self) -> Vec<u8> {
+        let t = self.alloc_txn();
+        build_get_element_attributes(t)
+    }
+
     pub fn handle_avctp_pdu(&mut self, pkt: &[u8]) -> AvrcpStepResult {
         let mut res = AvrcpStepResult::default();
         if pkt.len() < 6 {

@@ -1437,9 +1437,14 @@ fn run_winusb_session(
                                 if let Some(disc) = l2cap.build_disconn_req(ch.local_cid) {
                                     let _ = transport.send_acl_data(h, &disc);
                                 }
+                                // Proactively connect L2CAP BIP OBEX right away so the phone
+                                // includes Cover Art Handle (attr 0x08) in GetElementAttributes.
                                 if let Some(psm) = bip_psm {
-                                    if !last_art_handle.is_empty() && !bip_connect_started {
+                                    if !bip_connect_started {
                                         bip_connect_started = true;
+                                        logger.line(&format!(
+                                            "Opening proactive BIP L2CAP connection to PSM=0x{psm:04X}"
+                                        ));
                                         let (_, req) =
                                             l2cap.build_connect_req(psm, ChannelKind::BipObex);
                                         let _ = transport.send_acl_data(h, &req);
@@ -1453,6 +1458,10 @@ fn run_winusb_session(
                                 }
                                 for f in bres.outbound {
                                     let _ = transport.send_acl_data(h, &f);
+                                }
+                                if bres.just_connected && avctp_initialized {
+                                    let req = avrcp.request_element_attributes();
+                                    send_to_avctp(&transport, &l2cap, h, &req);
                                 }
                                 if let Some((_art_handle, bytes)) = bres.completed_art {
                                     current_art_bytes = Some(bytes);
@@ -1614,6 +1623,12 @@ fn run_winusb_session(
                                     send_to_avctp(&transport, &l2cap, h, out_pdu);
                                 }
                                 if step.metadata_updated {
+                                    logger.line(&format!(
+                                        "AVRCP meta: title='{}' artist='{}' art_handle='{}'",
+                                        avrcp.meta.title,
+                                        avrcp.meta.artist,
+                                        avrcp.meta.cover_art_handle
+                                    ));
                                     if avrcp.meta.cover_art_handle != last_art_handle {
                                         last_art_handle = avrcp.meta.cover_art_handle.clone();
                                         current_art_bytes = None;
