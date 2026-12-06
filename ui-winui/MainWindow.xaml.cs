@@ -11,6 +11,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
@@ -19,6 +20,21 @@ namespace A2dpAudioSink.UI;
 
 public sealed partial class MainWindow : Window
 {
+    private const uint WmSetIcon = 0x0080;
+    private const int IconSmall = 0;
+    private const int IconBig = 1;
+    private const uint ImageIcon = 1;
+    private const uint LrLoadFromFile = 0x0010;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadImageW(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
     private readonly CoreBridgeClient _bridge;
     private readonly TrayIconService _tray;
     private readonly ObservableCollection<BridgeDevice> _devices = new();
@@ -27,6 +43,8 @@ public sealed partial class MainWindow : Window
     private string? _lastArtSig;
     private bool _suppressUiEvents;
     private bool _allowExit;
+    private IntPtr _hIconBig;
+    private IntPtr _hIconSmall;
 
     public MainWindow(bool startMinimized)
     {
@@ -42,6 +60,11 @@ public sealed partial class MainWindow : Window
         if (File.Exists(icoPath))
         {
             AppWindow.SetIcon(icoPath);
+            IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            _hIconBig = LoadImageW(IntPtr.Zero, icoPath, ImageIcon, 32, 32, LrLoadFromFile);
+            _hIconSmall = LoadImageW(IntPtr.Zero, icoPath, ImageIcon, 16, 16, LrLoadFromFile);
+            if (_hIconBig != IntPtr.Zero) SendMessageW(hwnd, WmSetIcon, new IntPtr(IconBig), _hIconBig);
+            if (_hIconSmall != IntPtr.Zero) SendMessageW(hwnd, WmSetIcon, new IntPtr(IconSmall), _hIconSmall);
         }
 
         if (startMinimized)
@@ -83,6 +106,8 @@ public sealed partial class MainWindow : Window
         _allowExit = true;
         _tray.Dispose();
         _bridge.Dispose();
+        if (_hIconBig != IntPtr.Zero) { DestroyIcon(_hIconBig); _hIconBig = IntPtr.Zero; }
+        if (_hIconSmall != IntPtr.Zero) { DestroyIcon(_hIconSmall); _hIconSmall = IntPtr.Zero; }
         Close();
         Application.Current.Exit();
     }

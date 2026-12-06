@@ -21,7 +21,9 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Controls::BST_CHECKED;
-use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHChangeNotify, ShellExecuteW, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowTextW,
     LoadCursorW, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW,
@@ -252,11 +254,14 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
         legacy
     };
     let ico_path = opts.install_dir.join("icon.ico");
+    let link_ico_path = opts.install_dir.join("bt_bridge_icon.ico");
     let png_path = assets_dir.join("icon.png");
     let manifest_path = opts.install_dir.join("AppxManifest.xml");
     let uninstall_path = opts.install_dir.join("uninstall.exe");
 
     fs::write(&ico_path, BUNDLED_ICO).map_err(|e| format!("Write icon.ico failed: {e}"))?;
+    fs::write(&link_ico_path, BUNDLED_ICO)
+        .map_err(|e| format!("Write bt_bridge_icon.ico failed: {e}"))?;
     fs::write(&png_path, BUNDLED_PNG).map_err(|e| format!("Write icon.png failed: {e}"))?;
     fs::write(&manifest_path, BUNDLED_MANIFEST)
         .map_err(|e| format!("Write AppxManifest.xml failed: {e}"))?;
@@ -271,9 +276,12 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
     let _ = fs::remove_file(shortcut_path(true, "A2DP Audio Sink.lnk"));
     let _ = fs::remove_file(shortcut_path(false, "A2DP Audio Sink.lnk"));
 
-    create_shortcut(&start_menu_shortcut_path(), &exe_path, "", &ico_path)?;
+    create_shortcut(&start_menu_shortcut_path(), &exe_path, "", &link_ico_path)?;
     if opts.create_desktop_shortcut {
-        let _ = create_shortcut(&desktop_shortcut_path(), &exe_path, "", &ico_path);
+        let _ = create_shortcut(&desktop_shortcut_path(), &exe_path, "", &link_ico_path);
+    }
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
 
     // Write HKCU Uninstall entry
@@ -299,7 +307,7 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
             write_reg_sz(hkey, "DisplayName", "BT Bridge")?;
             write_reg_sz(hkey, "Publisher", "Jaiden051")?;
             write_reg_sz(hkey, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
-            write_reg_sz(hkey, "DisplayIcon", &ico_path.to_string_lossy())?;
+            write_reg_sz(hkey, "DisplayIcon", &link_ico_path.to_string_lossy())?;
             write_reg_sz(hkey, "InstallLocation", &opts.install_dir.to_string_lossy())?;
             write_reg_sz(hkey, "UninstallString", &uninstall_cmd)?;
             write_reg_dword(hkey, "NoModify", 1)?;
@@ -415,12 +423,16 @@ fn perform_uninstall(silent: bool, install_dir_override: Option<PathBuf>) -> Res
     for rel in [
         "a2dp-audio-sink.exe",
         "icon.ico",
+        "bt_bridge_icon.ico",
         "AppxManifest.xml",
         "assets\\icon.png",
     ] {
         let _ = fs::remove_file(dir.join(rel));
     }
     let _ = fs::remove_dir(dir.join("assets"));
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
 
     // Move CWD out of install dir so rmdir doesn't hit a working-directory lock, then delete self.
     // Use raw_arg so cmd.exe receives clean quotes without Rust's CRT backslash-escaping.
@@ -749,7 +761,8 @@ fn main() {
     if silent {
         let opts = InstallOpts {
             install_dir: dir,
-            create_desktop_shortcut: false,
+            create_desktop_shortcut: desktop_shortcut_path().exists()
+                || shortcut_path(false, "A2DP Audio Sink.lnk").exists(),
             start_on_boot: false,
             register_sparse,
             launch_after: false,
