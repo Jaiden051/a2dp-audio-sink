@@ -1,3 +1,6 @@
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -161,10 +164,10 @@ impl WasapiPlayer {
                 if avail == 0 {
                     wait_retries += 1;
                     if wait_retries >= 15 {
-                        // Drop frame rather than stalling WinUSB HCI/ACL loop if render endpoint hangs
+                        // Drop tail rather than stalling the render thread indefinitely
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(4));
+                    std::thread::sleep(Duration::from_millis(4));
                     continue;
                 }
                 wait_retries = 0;
@@ -225,6 +228,116 @@ impl Drop for WasapiPlayer {
     fn drop(&mut self) {
         unsafe {
             let _ = self.audio_client.Stop();
+        }
+    }
+}
+
+enum AudioMsg {
+    Samples(Vec<f32>, u32),
+    Restart,
+    Shutdown,
+}
+
+/// Non-blocking WASAPI render worker so USB ACL bulk reads never stall on WASAPI pacing.
+pub struct AudioOutputWorker {
+    tx: SyncSender<AudioMsg>,
+    thread: Option<JoinHandle<()>>,
+    initial_summary: Result<String, String>,
+}
+
+impl AudioOutputWorker {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::sync_channel::<AudioMsg>(64);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+
+        let thread = std::thread::Builder::new()
+            .name("wasapi-render".into())
+            .spawn(move || {
+                let mut player = match WasapiPlayer::open_default() {
+                    Ok(p) => {
+                        let _ = init_tx.send(Ok(p.format_summary()));
+                        Some(p)
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        None
+                    }
+                };
+                let mut last_ep_check = Instant::now();
+
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(120)) {
+                        Ok(AudioMsg::Samples(pcm, rate)) => {
+                            let ok = if let Some(ref p) = player {
+                                p.write_interleaved_stereo(&pcm, rate)
+                            } else {
+                                false
+                            };
+                            if !ok {
+                                drop(player.take());
+                                if let Ok(p) = WasapiPlayer::open_default() {
+                                    let _ = p.write_interleaved_stereo(&pcm, rate);
+                                    player = Some(p);
+                                }
+                            }
+                        }
+                        Ok(AudioMsg::Restart) => {
+                            drop(player.take());
+                            player = WasapiPlayer::open_default().ok();
+                        }
+                        Ok(AudioMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+
+                    if last_ep_check.elapsed() >= Duration::from_millis(450) {
+                        last_ep_check = Instant::now();
+                        if let Some(cur_ep) = WasapiPlayer::default_endpoint_id() {
+                            let same = player
+                                .as_ref()
+                                .is_some_and(|p| p.endpoint_id() == cur_ep);
+                            if !same {
+                                drop(player.take());
+                                player = WasapiPlayer::open_default().ok();
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let initial_summary = init_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| Err(String::from("WASAPI worker init timed out")));
+
+        Self {
+            tx,
+            thread,
+            initial_summary,
+        }
+    }
+
+    pub fn initial_status(&self) -> &Result<String, String> {
+        &self.initial_summary
+    }
+
+    pub fn send_samples(&self, pcm_lr: Vec<f32>, src_rate: u32) {
+        if pcm_lr.is_empty() || src_rate == 0 {
+            return;
+        }
+        let _ = self.tx.try_send(AudioMsg::Samples(pcm_lr, src_rate));
+    }
+
+    pub fn restart(&self) -> Result<String, String> {
+        let _ = self.tx.send(AudioMsg::Restart);
+        WasapiPlayer::open_default().map(|p| p.format_summary())
+    }
+}
+
+impl Drop for AudioOutputWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(AudioMsg::Shutdown);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
         }
     }
 }

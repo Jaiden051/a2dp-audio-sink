@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=third_party/freeaptx/freeaptx.c");
     println!("cargo:rerun-if-changed=third_party/freeaptx/freeaptx.h");
+    println!("cargo:rerun-if-changed=third_party/libldacdec");
     println!("cargo:rerun-if-changed={}", assets_dir.join("icon.ico").display());
     println!(
         "cargo:rerun-if-changed={}",
@@ -25,6 +26,19 @@ fn main() {
         .include("third_party/freeaptx")
         .warnings(false)
         .compile("freeaptx");
+
+    cc::Build::new()
+        .file("third_party/libldacdec/libldacdec.c")
+        .file("third_party/libldacdec/bit_allocation.c")
+        .file("third_party/libldacdec/bit_reader.c")
+        .file("third_party/libldacdec/huffCodes.c")
+        .file("third_party/libldacdec/imdct.c")
+        .file("third_party/libldacdec/spectrum.c")
+        .file("third_party/libldacdec/utility.c")
+        .file("third_party/libldacdec/ldac_shim.c")
+        .include("third_party/libldacdec")
+        .warnings(false)
+        .compile("ldacdec");
 
     embed_resource::compile("app.rc", embed_resource::NONE)
         .manifest_required()

@@ -68,9 +68,14 @@ impl AptxDecoder {
 
     /// Decode an A2DP aptX (classic) or aptX HD payload into interleaved f32 stereo PCM.
     /// `aptx_decode_sync` emits 24-bit signed little-endian L/R PCM triples (`LLLRRR`).
+    #[allow(dead_code)]
     pub fn decode_payload(&mut self, payload: &[u8]) -> Vec<f32> {
+        self.decode_payload_with_stats(payload).0
+    }
+
+    pub fn decode_payload_with_stats(&mut self, payload: &[u8]) -> (Vec<f32>, bool, usize) {
         if self.ctx.is_null() || payload.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false, 0);
         }
         let step = if self.hd { 6 } else { 4 };
         let chunks = (payload.len() / step) + 2;
@@ -101,7 +106,7 @@ impl AptxDecoder {
             let v = (s[0] as i32) | ((s[1] as i32) << 8) | ((s[2] as i8 as i32) << 16);
             out.push((v as f32 * scale).clamp(-1.0, 1.0));
         }
-        out
+        (out, synced != 0, dropped)
     }
 }
 

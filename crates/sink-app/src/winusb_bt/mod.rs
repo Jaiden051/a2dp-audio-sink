@@ -12,10 +12,10 @@ use crate::events::{
     notify_ui, AppStateHandle, ConnectionStatus, DiscoveredDevice, MediaCommand, WinUsbCommand,
 };
 use crate::volume_sync;
-use audio_out::WasapiPlayer;
+use audio_out::AudioOutputWorker;
 use avdtp::{strip_rtp_header, AvdtpSession, NegotiatedCodec};
 use avrcp::{build_passthrough_pair, AvrcpEngine};
-use codecs::{aac::AacDecoder, aptx::AptxDecoder, sbc::SbcDecoder};
+use codecs::{aac::AacDecoder, aptx::AptxDecoder, ldac::LdacDecoder, sbc::SbcDecoder};
 use dongle::{scan_winusb_dongle, UsbBtTransport};
 use futures_lite::future::{block_on, or};
 use l2cap::{AclReassembler, ChannelKind, L2capMux, CID_SIGNALING, PSM_AVCTP, PSM_AVDTP};
@@ -804,23 +804,18 @@ fn run_winusb_session(
     }
 
     let mut acl_q = iface.bulk_in_queue(transport.acl_in_ep);
-    acl_q.submit(RequestBuffer::new(acl_buf_len));
-    acl_q.submit(RequestBuffer::new(acl_buf_len));
-    acl_q.submit(RequestBuffer::new(acl_buf_len));
+    for _ in 0..8 {
+        acl_q.submit(RequestBuffer::new(acl_buf_len));
+    }
 
     let cmd_q = Arc::new(AsyncWakeQueue::<SessionEvent>::new());
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    let mut player = match WasapiPlayer::open_default() {
-        Ok(p) => {
-            logger.line(&format!("WASAPI audio output ready: {}", p.format_summary()));
-            Some(p)
-        }
-        Err(e) => {
-            logger.line(&format!("WASAPI open_default FAILED: {e}"));
-            None
-        }
-    };
+    let audio_out = AudioOutputWorker::spawn();
+    match audio_out.initial_status() {
+        Ok(summary) => logger.line(&format!("WASAPI render thread ready: {summary}")),
+        Err(e) => logger.line(&format!("WASAPI open_default FAILED: {e}")),
+    }
     let mut l2cap = L2capMux::new();
     let mut reassembler = AclReassembler::default();
     let mut avdtp = AvdtpSession::new(preferred_codec);
@@ -828,6 +823,7 @@ fn run_winusb_session(
     let mut aptx_dec = AptxDecoder::new(false);
     let mut aptx_hd_dec = AptxDecoder::new(true);
     let mut aac_dec = AacDecoder::new(44100);
+    let mut ldac_dec = LdacDecoder::new();
     let init_vol = volume_sync::get_system_volume_avrcp().unwrap_or(64);
     let mut avrcp = AvrcpEngine::new(sync_volume, init_vol);
 
@@ -841,7 +837,6 @@ fn run_winusb_session(
     let mut passthrough_txn: u8 = 0;
     let mut last_streaming = false;
     let mut media_pkt_count: u64 = 0;
-    let mut last_endpoint_check = Instant::now();
     let mut next_cmd: Option<WinUsbCommand> = None;
 
     std::thread::scope(|scope| {
@@ -923,32 +918,21 @@ fn run_winusb_session(
                         continue;
                     }
                     if matches!(c, WinUsbCommand::RestartAudio) {
-                        drop(player.take());
                         sbc_dec.reset();
                         aptx_dec.reset();
                         aptx_hd_dec.reset();
                         aac_dec.reset();
+                        ldac_dec.reset();
                         media_pkt_count = 0;
-                        player = match WasapiPlayer::open_default() {
-                            Ok(p) => {
-                                let msg = format!("WinUSB WASAPI restarted ({})", p.format_summary());
-                                logger.line(&msg);
-                                let mut g = state.lock().unwrap();
-                                g.status_banner = msg;
-                                drop(g);
-                                notify_ui(state);
-                                Some(p)
-                            }
-                            Err(e) => {
-                                let msg = format!("WinUSB WASAPI restart failed: {e}");
-                                logger.line(&msg);
-                                let mut g = state.lock().unwrap();
-                                g.status_banner = msg;
-                                drop(g);
-                                notify_ui(state);
-                                None
-                            }
+                        let msg = match audio_out.restart() {
+                            Ok(summary) => format!("WinUSB WASAPI restarted ({summary})"),
+                            Err(e) => format!("WinUSB WASAPI restart failed: {e}"),
                         };
+                        logger.line(&msg);
+                        let mut g = state.lock().unwrap();
+                        g.status_banner = msg;
+                        drop(g);
+                        notify_ui(state);
                         continue;
                     }
                     match handle_session_cmd(
@@ -975,32 +959,6 @@ fn run_winusb_session(
                     break 'session;
                 }
                 SessionEvent::Tick => {
-                    if last_endpoint_check.elapsed() >= Duration::from_millis(450) {
-                        last_endpoint_check = Instant::now();
-                        if let Some(cur_ep) = WasapiPlayer::default_endpoint_id() {
-                            let same = player
-                                .as_ref()
-                                .is_some_and(|p| p.endpoint_id() == cur_ep);
-                            if !same {
-                                drop(player.take());
-                                match WasapiPlayer::open_default() {
-                                    Ok(p) => {
-                                        logger.line(&format!(
-                                            "Windows default audio switched -> WASAPI reopened ({})",
-                                            p.format_summary()
-                                        ));
-                                        player = Some(p);
-                                    }
-                                    Err(e) => {
-                                        logger.line(&format!(
-                                            "Windows audio switch reopen FAILED: {e}"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     if !avctp_initialized && l2cap.is_channel_ready(ChannelKind::Avctp) {
                         if let Some(h) = acl_handle {
                             avctp_initialized = true;
@@ -1123,6 +1081,7 @@ fn run_winusb_session(
                             aptx_dec.reset();
                             aptx_hd_dec.reset();
                             aac_dec.reset();
+                            ldac_dec.reset();
                             avrcp = AvrcpEngine::new(
                                 avrcp.sync_volume,
                                 volume_sync::get_system_volume_avrcp().unwrap_or(64),
@@ -1361,9 +1320,13 @@ fn run_winusb_session(
                             }
                             ChannelKind::AvdtpMedia => {
                                 media_pkt_count += 1;
+                                let mut diag_note = String::new();
                                 let (pcm, out_rate) = match avdtp.active_codec {
                                     NegotiatedCodec::Aptx => {
-                                        (aptx_dec.decode_payload(&payload), avdtp.sample_rate)
+                                        let (p, synced, dropped) =
+                                            aptx_dec.decode_payload_with_stats(&payload);
+                                        diag_note = format!(" synced={synced} dropped={dropped}");
+                                        (p, avdtp.sample_rate)
                                     }
                                     NegotiatedCodec::Sbc => {
                                         if let Some(media_bytes) = strip_rtp_header(&payload) {
@@ -1376,19 +1339,31 @@ fn run_winusb_session(
                                     }
                                     NegotiatedCodec::AptxHd => {
                                         if let Some(media_bytes) = strip_rtp_header(&payload) {
-                                            (
-                                                aptx_hd_dec.decode_payload(media_bytes),
-                                                avdtp.sample_rate,
-                                            )
+                                            let (p, synced, dropped) =
+                                                aptx_hd_dec.decode_payload_with_stats(media_bytes);
+                                            diag_note =
+                                                format!(" synced={synced} dropped={dropped}");
+                                            (p, avdtp.sample_rate)
                                         } else {
                                             (Vec::new(), avdtp.sample_rate)
                                         }
                                     }
                                     NegotiatedCodec::Aac => {
                                         if let Some(media_bytes) = strip_rtp_header(&payload) {
-                                            aac_dec
-                                                .decode_latm_payload(media_bytes)
-                                                .unwrap_or((Vec::new(), avdtp.sample_rate))
+                                            match aac_dec.decode_latm_payload(media_bytes) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    diag_note = format!(" err={e}");
+                                                    (Vec::new(), avdtp.sample_rate)
+                                                }
+                                            }
+                                        } else {
+                                            (Vec::new(), avdtp.sample_rate)
+                                        }
+                                    }
+                                    NegotiatedCodec::Ldac => {
+                                        if let Some(media_bytes) = strip_rtp_header(&payload) {
+                                            ldac_dec.decode_a2dp_payload(media_bytes)
                                         } else {
                                             (Vec::new(), avdtp.sample_rate)
                                         }
@@ -1401,30 +1376,15 @@ fn run_winusb_session(
                                 {
                                     let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                                     logger.line(&format!(
-                                        "Media pkt #{media_pkt_count}: codec={} raw={} samples={} sr={} peak={peak:.4} player={}",
+                                        "Media pkt #{media_pkt_count}: codec={} raw={} [{}] samples={} sr={} peak={peak:.4}{diag_note}",
                                         avdtp.active_codec.label(),
                                         payload.len(),
+                                        fmt_hex_prefix(&payload, 16),
                                         pcm.len(),
-                                        out_rate,
-                                        player.is_some()
+                                        out_rate
                                     ));
                                 }
-                                let write_ok = if let Some(ref p) = player {
-                                    p.write_interleaved_stereo(&pcm, out_rate)
-                                } else {
-                                    false
-                                };
-                                if !write_ok && !pcm.is_empty() {
-                                    drop(player.take());
-                                    if let Ok(p) = WasapiPlayer::open_default() {
-                                        logger.line(&format!(
-                                            "WASAPI invalidated -> auto-reopened ({})",
-                                            p.format_summary()
-                                        ));
-                                        let _ = p.write_interleaved_stereo(&pcm, out_rate);
-                                        player = Some(p);
-                                    }
-                                }
+                                audio_out.send_samples(pcm, out_rate);
                             }
                             ChannelKind::Avctp => {
                                 let step = avrcp.handle_avctp_pdu(&payload);

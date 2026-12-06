@@ -27,6 +27,7 @@ impl BackendKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreferredCodec {
     AutoBest,
+    Ldac,
     AptxHd,
     Aptx,
     Aac,
@@ -43,6 +44,7 @@ impl PreferredCodec {
     pub fn label(self) -> &'static str {
         match self {
             Self::AutoBest => "Auto (Best Available)",
+            Self::Ldac => "LDAC (Sony Hi-Res)",
             Self::AptxHd => "aptX HD (24-bit)",
             Self::Aptx => "aptX (Classic)",
             Self::Aac => "AAC-LC",
@@ -50,8 +52,9 @@ impl PreferredCodec {
         }
     }
 
-    pub const ALL: [PreferredCodec; 5] = [
+    pub const ALL: [PreferredCodec; 6] = [
         PreferredCodec::AutoBest,
+        PreferredCodec::Ldac,
         PreferredCodec::AptxHd,
         PreferredCodec::Aptx,
         PreferredCodec::Aac,

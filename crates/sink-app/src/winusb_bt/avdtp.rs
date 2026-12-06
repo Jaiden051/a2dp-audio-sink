@@ -4,6 +4,7 @@ pub const SEID_SBC: u8 = 1;
 pub const SEID_AAC: u8 = 2;
 pub const SEID_APTX: u8 = 3;
 pub const SEID_APTX_HD: u8 = 4;
+pub const SEID_LDAC: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NegotiatedCodec {
@@ -11,6 +12,7 @@ pub enum NegotiatedCodec {
     Aac,
     Aptx,
     AptxHd,
+    Ldac,
 }
 
 impl NegotiatedCodec {
@@ -20,6 +22,7 @@ impl NegotiatedCodec {
             Self::Aac => "AAC",
             Self::Aptx => "aptX",
             Self::AptxHd => "aptX HD",
+            Self::Ldac => "LDAC",
         }
     }
 }
@@ -43,7 +46,8 @@ impl AvdtpSession {
 
     pub fn advertised_seids(&self) -> Vec<u8> {
         match self.preferred {
-            PreferredCodec::AutoBest => vec![SEID_APTX_HD, SEID_APTX, SEID_AAC, SEID_SBC],
+            PreferredCodec::AutoBest => vec![SEID_LDAC, SEID_APTX_HD, SEID_APTX, SEID_AAC, SEID_SBC],
+            PreferredCodec::Ldac => vec![SEID_LDAC, SEID_SBC],
             PreferredCodec::AptxHd => vec![SEID_APTX_HD, SEID_SBC],
             PreferredCodec::Aptx => vec![SEID_APTX, SEID_SBC],
             PreferredCodec::Aac => vec![SEID_AAC, SEID_SBC],
@@ -103,6 +107,12 @@ impl AvdtpSession {
                             0x00, 0x00, 0x00,
                         ]);
                     }
+                    SEID_LDAC => {
+                        // Vendor(0xFF), Sony 0x0000012D, Codec 0x00AA, Freq 0x3C (44.1/48/88.2/96k), ChMode 0x07
+                        rsp.extend_from_slice(&[
+                            0x07, 0x0A, 0x00, 0xFF, 0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x3C, 0x07,
+                        ]);
+                    }
                     _ => return Some(vec![(txn_label << 4) | 0x03, sig_id, 0x12]), // BAD_ACP_SEID
                 }
                 Some(rsp)
@@ -111,6 +121,10 @@ impl AvdtpSession {
             0x03 if pdu.len() >= 4 => {
                 let acp_seid = pdu[2] >> 2;
                 match acp_seid {
+                    SEID_LDAC => {
+                        self.active_codec = NegotiatedCodec::Ldac;
+                        self.sample_rate = 96000;
+                    }
                     SEID_APTX_HD => {
                         self.active_codec = NegotiatedCodec::AptxHd;
                         self.sample_rate = 48000;
@@ -207,19 +221,33 @@ fn parse_sample_rate_from_caps(caps: &[u8], active: NegotiatedCodec) -> Option<u
                     None
                 };
             }
+            (NegotiatedCodec::Ldac, 0xFF) if info.len() >= 10 => {
+                return if info[8] & 0x04 != 0 {
+                    Some(96000)
+                } else if info[8] & 0x08 != 0 {
+                    Some(88200)
+                } else if info[8] & 0x10 != 0 {
+                    Some(48000)
+                } else if info[8] & 0x20 != 0 {
+                    Some(44100)
+                } else {
+                    None
+                };
+            }
             _ => {}
         }
     }
     None
 }
 
-/// Strip standard 12-byte RTP header (+ CSRC / extension if present) from AVDTP media packet.
+/// Strip standard 12-byte RTP header (+ CSRC / extension / padding if present) from AVDTP media packet.
 pub fn strip_rtp_header(pkt: &[u8]) -> Option<&[u8]> {
-    if pkt.len() < 12 {
+    if pkt.len() < 12 || (pkt[0] >> 6) != 2 {
         return None;
     }
-    let cc = (pkt[0] & 0x0F) as usize;
+    let has_padding = (pkt[0] & 0x20) != 0;
     let has_ext = (pkt[0] & 0x10) != 0;
+    let cc = (pkt[0] & 0x0F) as usize;
     let mut off = 12 + cc * 4;
     if has_ext {
         if off + 4 > pkt.len() {
@@ -228,8 +256,15 @@ pub fn strip_rtp_header(pkt: &[u8]) -> Option<&[u8]> {
         let ext_words = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
         off += 4 + ext_words * 4;
     }
-    if off <= pkt.len() {
-        Some(&pkt[off..])
+    let mut end = pkt.len();
+    if has_padding && end > off {
+        let pad_len = pkt[end - 1] as usize;
+        if pad_len > 0 && end - pad_len >= off {
+            end -= pad_len;
+        }
+    }
+    if off <= end {
+        Some(&pkt[off..end])
     } else {
         None
     }
@@ -256,12 +291,47 @@ mod tests {
     }
 
     #[test]
-    fn avdtp_auto_best_prioritizes_aptx_hd_first() {
+    fn avdtp_auto_best_prioritizes_ldac_then_aptx_hd() {
         let s = AvdtpSession::new(PreferredCodec::AutoBest);
         assert_eq!(
             s.advertised_seids(),
-            vec![SEID_APTX_HD, SEID_APTX, SEID_AAC, SEID_SBC]
+            vec![SEID_LDAC, SEID_APTX_HD, SEID_APTX, SEID_AAC, SEID_SBC]
         );
+    }
+
+    #[test]
+    fn avdtp_advertises_and_configures_ldac() {
+        let mut s = AvdtpSession::new(PreferredCodec::Ldac);
+        assert_eq!(s.advertised_seids(), vec![SEID_LDAC, SEID_SBC]);
+        let caps = s.handle_signaling(&[0x10, 0x02, SEID_LDAC << 2]).expect("ldac caps");
+        assert!(caps.windows(6).any(|w| w == [0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00]));
+
+        // SetConfiguration LDAC at 96kHz (info[8] = 0x04)
+        let cfg_96 = [
+            0x20, 0x03, SEID_LDAC << 2, 0x04,
+            0x07, 0x0A, 0x00, 0xFF, 0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x04, 0x01,
+        ];
+        let _ = s.handle_signaling(&cfg_96);
+        assert_eq!(s.active_codec, NegotiatedCodec::Ldac);
+        assert_eq!(s.sample_rate, 96000);
+
+        // Reconfigure LDAC to 48kHz (info[8] = 0x10)
+        let cfg_48 = [
+            0x30, 0x05, SEID_LDAC << 2,
+            0x07, 0x0A, 0x00, 0xFF, 0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x10, 0x01,
+        ];
+        let _ = s.handle_signaling(&cfg_48);
+        assert_eq!(s.sample_rate, 48000);
+    }
+
+    #[test]
+    fn strip_rtp_header_handles_extension_and_padding() {
+        let mut pkt = vec![0xB0, 0x60, 0, 1, 0, 0, 0, 10, 0, 0, 0, 2]; // v=2, pad=1, ext=1
+        pkt.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44]); // 1 ext word
+        pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // payload
+        pkt.extend_from_slice(&[0x00, 0x00, 0x03]); // 3 padding bytes
+        assert_eq!(strip_rtp_header(&pkt), Some(&[0xAA, 0xBB, 0xCC][..]));
+        assert_eq!(strip_rtp_header(&[0x00; 12]), None); // wrong RTP version
     }
 
     #[test]
