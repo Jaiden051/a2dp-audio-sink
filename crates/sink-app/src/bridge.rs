@@ -23,6 +23,28 @@ pub struct BridgeState {
     pub hfp_global_status: String,
     pub start_on_boot: bool,
     pub any_connected: bool,
+    pub telemetry: BridgeTelemetry,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeTelemetry {
+    pub backend: String,
+    pub codec: String,
+    pub sample_rate_hz: u32,
+    pub bitrate_kbps: u32,
+    pub packets_per_sec: u32,
+    pub total_packets: u64,
+    pub dropped_frames: u64,
+    pub decoder_synced: bool,
+    pub peak_level: f32,
+    pub wasapi_format: String,
+    pub dongle_vid_pid: String,
+    pub dongle_bd_addr: String,
+    pub avrcp_ready: bool,
+    pub connected_device: String,
+    pub connected_mac: String,
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +238,12 @@ pub fn snapshot_bridge_state(state: &AppStateHandle) -> BridgeState {
         .cloned()
         .or_else(|| ordered.first().map(|d| d.id.clone()));
 
+    let (connected_device, connected_mac) = ordered
+        .iter()
+        .find(|d| d.status == ConnectionStatus::Connected)
+        .map(|d| (d.name.clone(), d.mac_address.clone()))
+        .unwrap_or_else(|| (String::from("None"), String::from("None")));
+
     let devices = ordered
         .into_iter()
         .map(|d| {
@@ -272,6 +300,24 @@ pub fn snapshot_bridge_state(state: &AppStateHandle) -> BridgeState {
         hfp_global_status: g.hfp_global_status.clone(),
         start_on_boot: g.config.start_on_boot,
         any_connected,
+        telemetry: BridgeTelemetry {
+            backend: g.telemetry.backend.clone(),
+            codec: g.telemetry.codec.clone(),
+            sample_rate_hz: g.telemetry.sample_rate_hz,
+            bitrate_kbps: g.telemetry.bitrate_kbps,
+            packets_per_sec: g.telemetry.packets_per_sec,
+            total_packets: g.telemetry.total_packets,
+            dropped_frames: g.telemetry.dropped_frames,
+            decoder_synced: g.telemetry.decoder_synced,
+            peak_level: g.telemetry.peak_level,
+            wasapi_format: g.telemetry.wasapi_format.clone(),
+            dongle_vid_pid: g.telemetry.dongle_vid_pid.clone(),
+            dongle_bd_addr: g.telemetry.dongle_bd_addr.clone(),
+            avrcp_ready: g.telemetry.avrcp_ready,
+            connected_device,
+            connected_mac,
+            recent_logs: g.telemetry.recent_logs.clone(),
+        },
     }
 }
 
@@ -326,7 +372,7 @@ pub fn run_bridge_loop(
             let mut dirty = false;
 
             while !stop_pub.load(Ordering::Relaxed) {
-                match wake_rx.recv_timeout(Duration::from_millis(40)) {
+                match wake_rx.recv_timeout(Duration::from_millis(15)) {
                     Ok(()) => {
                         dirty = true;
                         while wake_rx.try_recv().is_ok() {}
@@ -334,7 +380,7 @@ pub fn run_bridge_loop(
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                if dirty && last_emit.elapsed() >= Duration::from_millis(40) {
+                if dirty && last_emit.elapsed() >= Duration::from_millis(15) {
                     dirty = false;
                     last_emit = Instant::now();
                     emit();
@@ -514,13 +560,32 @@ fn dispatch_command(
             });
         }
         BridgeCommand::MediaPlayPause => {
-            let _ = media_tx.send(MediaCommand::PlayPause);
+            let (winusb_active, is_playing) = {
+                let g = state.lock().unwrap();
+                (g.dongle.connected_mac.is_some(), g.now_playing.is_playing)
+            };
+            if winusb_active {
+                let op = if is_playing { 0x46 } else { 0x44 };
+                let _ = winusb_tx.send(WinUsbCommand::SendAvrcpPassThrough(op));
+            } else {
+                let _ = media_tx.send(MediaCommand::PlayPause);
+            }
         }
         BridgeCommand::MediaNext => {
-            let _ = media_tx.send(MediaCommand::Next);
+            let winusb_active = state.lock().unwrap().dongle.connected_mac.is_some();
+            if winusb_active {
+                let _ = winusb_tx.send(WinUsbCommand::SendAvrcpPassThrough(0x4B));
+            } else {
+                let _ = media_tx.send(MediaCommand::Next);
+            }
         }
         BridgeCommand::MediaPrev => {
-            let _ = media_tx.send(MediaCommand::Previous);
+            let winusb_active = state.lock().unwrap().dongle.connected_mac.is_some();
+            if winusb_active {
+                let _ = winusb_tx.send(WinUsbCommand::SendAvrcpPassThrough(0x4C));
+            } else {
+                let _ = media_tx.send(MediaCommand::Previous);
+            }
         }
         BridgeCommand::SetStartOnBoot { value } => {
             if autostart::set_start_on_boot(value).is_ok() {
@@ -560,6 +625,7 @@ mod tests {
         let snap = snapshot_bridge_state(&state);
         let serialized = serde_json::to_string(&snap).expect("serialize BridgeState");
         assert!(serialized.contains("\"devices\":["));
+        assert!(serialized.contains("\"telemetry\":{"));
         assert!(serialized.contains("\"Galaxy\""));
         assert_eq!(encode_base64(&[1, 2, 3, 4]), "AQIDBA==");
     }

@@ -77,12 +77,52 @@ impl Default for DongleInfo {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TelemetryInfo {
+    pub backend: String,
+    pub codec: String,
+    pub sample_rate_hz: u32,
+    pub bitrate_kbps: u32,
+    pub packets_per_sec: u32,
+    pub total_packets: u64,
+    pub dropped_frames: u64,
+    pub decoder_synced: bool,
+    pub peak_level: f32,
+    pub wasapi_format: String,
+    pub dongle_vid_pid: String,
+    pub dongle_bd_addr: String,
+    pub avrcp_ready: bool,
+    pub recent_logs: Vec<String>,
+}
+
+impl Default for TelemetryInfo {
+    fn default() -> Self {
+        Self {
+            backend: String::from("Idle"),
+            codec: String::from("None"),
+            sample_rate_hz: 0,
+            bitrate_kbps: 0,
+            packets_per_sec: 0,
+            total_packets: 0,
+            dropped_frames: 0,
+            decoder_synced: false,
+            peak_level: 0.0,
+            wasapi_format: String::from("Not initialized"),
+            dongle_vid_pid: String::from("None"),
+            dongle_bd_addr: String::from("None"),
+            avrcp_ready: false,
+            recent_logs: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SharedState {
     pub config: AppConfig,
     pub devices: HashMap<String, DiscoveredDevice>,
     pub now_playing: NowPlayingInfo,
     pub dongle: DongleInfo,
+    pub telemetry: TelemetryInfo,
     pub status_banner: String,
     pub hfp_global_status: String,
     pub ui_hwnd: isize,
@@ -95,10 +135,19 @@ impl SharedState {
             devices: HashMap::new(),
             now_playing: NowPlayingInfo::default(),
             dongle: DongleInfo::default(),
+            telemetry: TelemetryInfo::default(),
             status_banner: String::from("Ready"),
             hfp_global_status: String::from("Checking package identity..."),
             ui_hwnd: 0,
         }
+    }
+
+    pub fn push_debug_log(&mut self, line: String) {
+        if self.telemetry.recent_logs.len() >= 40 {
+            let drain = self.telemetry.recent_logs.len() - 39;
+            self.telemetry.recent_logs.drain(0..drain);
+        }
+        self.telemetry.recent_logs.push(line);
     }
 
     pub fn any_connected(&self) -> bool {

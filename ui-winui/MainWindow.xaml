@@ -50,6 +50,11 @@
                         <FontIcon Glyph="&#xE7F4;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem Content="Debug &amp; Status" Tag="debug">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9D9;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
             </NavigationView.MenuItems>
 
             <ScrollViewer Padding="24,12,24,24">
@@ -465,7 +470,7 @@
                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                             BorderThickness="1"
-                            CornerRadius="8"
+                            CornerRadius="8,8,2,2"
                             Padding="16,12">
                             <Grid ColumnSpacing="16">
                                 <Grid.ColumnDefinitions>
@@ -488,6 +493,40 @@
                                     OnContent="On"
                                     OffContent="Off"
                                     Toggled="BootToggle_Toggled" />
+                            </Grid>
+                        </Border>
+
+                        <Border
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            CornerRadius="2,2,8,8"
+                            Padding="16,12"
+                            Margin="0,-12,0,0">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE790;" FontSize="18" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                    <TextBlock Text="Window Backdrop &amp; Blur (Follows Windows Theme)" Style="{StaticResource BodyTextBlockStyle}" />
+                                    <TextBlock
+                                        Text="Automatically adapts Light / Dark colors from Windows Settings"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                                <ComboBox
+                                    x:Name="BackdropCombo"
+                                    Grid.Column="2"
+                                    MinWidth="220"
+                                    SelectedIndex="0"
+                                    SelectionChanged="BackdropCombo_SelectionChanged">
+                                    <ComboBoxItem Content="Mica (Windows 11 Default)" Tag="MicaBase" />
+                                    <ComboBoxItem Content="Mica Alt (Tinted Depth)" Tag="MicaAlt" />
+                                    <ComboBoxItem Content="Desktop Acrylic (Blur)" Tag="Acrylic" />
+                                </ComboBox>
                             </Grid>
                         </Border>
 
@@ -520,6 +559,116 @@
                                     Text="Version 0.2.0"
                                     Style="{StaticResource CaptionTextBlockStyle}"
                                     Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- PAGE 3: Debug & Status -->
+                    <StackPanel x:Name="DebugPanel" Spacing="16" Visibility="Collapsed">
+                        <TextBlock
+                            Text="Live Audio &amp; Bluetooth Telemetry"
+                            Style="{StaticResource BodyStrongTextBlockStyle}" />
+
+                        <!-- 2x3 Metric Cards -->
+                        <Grid ColumnSpacing="10" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <Border Grid.Row="0" Grid.Column="0" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Bitrate" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="DbgBitrateText" Text="0 kbps" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Row="0" Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Active Codec" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="DbgCodecText" Text="None" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Row="0" Grid.Column="2" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Sample Rate" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="DbgRateText" Text="— Hz" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Row="1" Grid.Column="0" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                <StackPanel Spacing="6">
+                                    <Grid>
+                                        <TextBlock Text="Output Peak" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock x:Name="DbgPeakText" Text="-inf dBFS" Style="{StaticResource CaptionTextBlockStyle}" HorizontalAlignment="Right" />
+                                    </Grid>
+                                    <ProgressBar x:Name="DbgPeakBar" Minimum="0" Maximum="100" Value="0" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Row="1" Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Packet Rate" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="DbgPktsText" Text="0 pkts/s" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Row="1" Grid.Column="2" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Decoder Sync" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock x:Name="DbgSyncText" Text="Idle" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <!-- Session & Hardware Details -->
+                        <Border
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="16,12">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="Session &amp; Hardware" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                <TextBlock x:Name="DbgDeviceText" Text="Device: None" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Name="DbgBackendText" Text="Backend: Idle" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Name="DbgWasapiText" Text="WASAPI Output: Not initialized" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Name="DbgDongleText" Text="WinUSB Dongle: None" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Name="DbgAvrcpText" Text="AVRCP Control: Inactive" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Recent Logs -->
+                        <Border
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="16,12">
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <TextBlock Text="Recent Event Log" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                                        <Button Content="Copy Diagnostics" Click="CopyDiagnostics_Click" />
+                                        <Button Content="Open Log Folder" Click="OpenLogFolder_Click" />
+                                    </StackPanel>
+                                </Grid>
+                                <TextBox
+                                    x:Name="DbgLogBox"
+                                    IsReadOnly="True"
+                                    AcceptsReturn="True"
+                                    TextWrapping="NoWrap"
+                                    FontFamily="Consolas"
+                                    FontSize="12"
+                                    Height="200"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto" />
                             </StackPanel>
                         </Border>
                     </StackPanel>

@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
@@ -87,8 +89,8 @@ impl WasapiPlayer {
                 ));
             }
 
-            // 100ms shared-mode buffer (1_000_000 100-ns units)
-            let hns_buffer = 1_000_000i64;
+            // 35ms low-latency shared-mode buffer (350_000 100-ns units)
+            let hns_buffer = 350_000i64;
             audio_client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -129,6 +131,14 @@ impl WasapiPlayer {
 
     pub fn endpoint_id(&self) -> &str {
         &self.endpoint_id
+    }
+
+    pub fn reset_stream(&self) {
+        unsafe {
+            let _ = self.audio_client.Stop();
+            let _ = self.audio_client.Reset();
+            let _ = self.audio_client.Start();
+        }
     }
 
     pub fn format_summary(&self) -> String {
@@ -234,6 +244,7 @@ impl Drop for WasapiPlayer {
 
 enum AudioMsg {
     Samples(Vec<f32>, u32),
+    Flush,
     Restart,
     Shutdown,
 }
@@ -243,12 +254,14 @@ pub struct AudioOutputWorker {
     tx: SyncSender<AudioMsg>,
     thread: Option<JoinHandle<()>>,
     initial_summary: Result<String, String>,
+    dropped_frames: Arc<AtomicU64>,
 }
 
 impl AudioOutputWorker {
     pub fn spawn() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<AudioMsg>(64);
+        let (tx, rx) = mpsc::sync_channel::<AudioMsg>(8);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+        let dropped_frames = Arc::new(AtomicU64::new(0));
 
         let thread = std::thread::Builder::new()
             .name("wasapi-render".into())
@@ -281,7 +294,14 @@ impl AudioOutputWorker {
                                 }
                             }
                         }
+                        Ok(AudioMsg::Flush) => {
+                            while rx.try_recv().is_ok() {}
+                            if let Some(ref p) = player {
+                                p.reset_stream();
+                            }
+                        }
                         Ok(AudioMsg::Restart) => {
+                            while rx.try_recv().is_ok() {}
                             drop(player.take());
                             player = WasapiPlayer::open_default().ok();
                         }
@@ -313,6 +333,7 @@ impl AudioOutputWorker {
             tx,
             thread,
             initial_summary,
+            dropped_frames,
         }
     }
 
@@ -320,11 +341,21 @@ impl AudioOutputWorker {
         &self.initial_summary
     }
 
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+
     pub fn send_samples(&self, pcm_lr: Vec<f32>, src_rate: u32) {
         if pcm_lr.is_empty() || src_rate == 0 {
             return;
         }
-        let _ = self.tx.try_send(AudioMsg::Samples(pcm_lr, src_rate));
+        if self.tx.try_send(AudioMsg::Samples(pcm_lr, src_rate)).is_err() {
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn flush(&self) {
+        let _ = self.tx.try_send(AudioMsg::Flush);
     }
 
     pub fn restart(&self) -> Result<String, String> {

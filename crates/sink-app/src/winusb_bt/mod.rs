@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 struct WinUsbLogger {
     file: Option<std::fs::File>,
     start: Instant,
+    state: Option<AppStateHandle>,
 }
 
 impl WinUsbLogger {
@@ -44,7 +45,7 @@ impl WinUsbLogger {
             .unwrap_or_else(|| std::env::temp_dir().join("winusb.log"))
     }
 
-    fn open_fresh() -> Self {
+    fn open_fresh_with_state(state: Option<AppStateHandle>) -> Self {
         let path = Self::log_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -58,16 +59,23 @@ impl WinUsbLogger {
         let mut s = Self {
             file,
             start: Instant::now(),
+            state,
         };
         s.line("WinUSB session log initialized");
         s
     }
 
     fn line(&mut self, msg: &str) {
+        let ms = self.start.elapsed().as_millis();
+        let formatted = format!("[{ms:>7}ms] {msg}");
         if let Some(ref mut f) = self.file {
-            let ms = self.start.elapsed().as_millis();
-            let _ = writeln!(f, "[{ms:>7}ms] {msg}");
+            let _ = writeln!(f, "{formatted}");
             let _ = f.flush();
+        }
+        if let Some(ref st) = self.state {
+            if let Ok(mut g) = st.try_lock() {
+                g.push_debug_log(formatted);
+            }
         }
     }
 }
@@ -679,6 +687,11 @@ fn mark_peer_disconnected(state: &AppStateHandle, dev_id: Option<&str>) {
     g.dongle.synced_volume_pct = None;
     g.dongle.connected_mac = None;
     g.dongle.active_codec = String::from("None");
+    g.telemetry.bitrate_kbps = 0;
+    g.telemetry.packets_per_sec = 0;
+    g.telemetry.peak_level = 0.0;
+    g.telemetry.avrcp_ready = false;
+    g.telemetry.decoder_synced = false;
     if let Some(did) = dev_id {
         if let Some(d) = g.devices.get_mut(did) {
             d.status = ConnectionStatus::Disconnected;
@@ -697,7 +710,7 @@ fn run_winusb_session(
     preferred_codec: PreferredCodec,
     sync_volume: bool,
 ) -> Option<WinUsbCommand> {
-    let mut logger = WinUsbLogger::open_fresh();
+    let mut logger = WinUsbLogger::open_fresh_with_state(Some(state.clone()));
     let target_dev_id = target.as_ref().map(|(id, _)| id.clone());
     let target_bd_addr = if let Some((ref dev_id, ref mac)) = target {
         match hci::parse_mac(mac) {
@@ -781,6 +794,13 @@ fn run_winusb_session(
         }
     };
 
+    {
+        let mut g = state.lock().unwrap();
+        g.telemetry.backend = String::from("WinUSB 2nd Dongle");
+        g.telemetry.dongle_vid_pid = format!("{:04X}:{:04X}", transport.vid, transport.pid);
+        g.telemetry.dongle_bd_addr = local_bd_addr.clone();
+    }
+
     if let Some(bd_addr) = target_bd_addr {
         let target_mac = target.as_ref().map(|t| t.1.as_str()).unwrap_or("");
         logger.line(&format!("Initiating HCI_CREATE_CONNECTION to {target_mac}"));
@@ -813,8 +833,16 @@ fn run_winusb_session(
 
     let audio_out = AudioOutputWorker::spawn();
     match audio_out.initial_status() {
-        Ok(summary) => logger.line(&format!("WASAPI render thread ready: {summary}")),
-        Err(e) => logger.line(&format!("WASAPI open_default FAILED: {e}")),
+        Ok(summary) => {
+            logger.line(&format!("WASAPI render thread ready: {summary}"));
+            let mut g = state.lock().unwrap();
+            g.telemetry.wasapi_format = summary.clone();
+        }
+        Err(e) => {
+            logger.line(&format!("WASAPI open_default FAILED: {e}"));
+            let mut g = state.lock().unwrap();
+            g.telemetry.wasapi_format = format!("Error: {e}");
+        }
     }
     let mut l2cap = L2capMux::new();
     let mut reassembler = AclReassembler::default();
@@ -837,6 +865,11 @@ fn run_winusb_session(
     let mut passthrough_txn: u8 = 0;
     let mut last_streaming = false;
     let mut media_pkt_count: u64 = 0;
+    let mut win_bytes: u64 = 0;
+    let mut win_pkts: u64 = 0;
+    let mut win_peak: f32 = 0.0;
+    let mut last_synced_flag = false;
+    let mut last_telemetry_flush = Instant::now();
     let mut next_cmd: Option<WinUsbCommand> = None;
 
     std::thread::scope(|scope| {
@@ -848,13 +881,13 @@ fn run_winusb_session(
             .spawn_scoped(scope, move || {
                 let mut last_tick = Instant::now();
                 while !stop_tick.load(Ordering::Relaxed) {
-                    let res = rx_tick.lock().unwrap().recv_timeout(Duration::from_millis(40));
+                    let res = rx_tick.lock().unwrap().recv_timeout(Duration::from_millis(10));
                     match res {
                         Ok(c) => q_tick.push(SessionEvent::Cmd(c)),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    if last_tick.elapsed() >= Duration::from_millis(150) {
+                    if last_tick.elapsed() >= Duration::from_millis(120) {
                         last_tick = Instant::now();
                         q_tick.push(SessionEvent::Tick);
                     }
@@ -935,6 +968,12 @@ fn run_winusb_session(
                         notify_ui(state);
                         continue;
                     }
+                    if let WinUsbCommand::SendAvrcpPassThrough(op_id) = c {
+                        // Immediately flush stale buffered WASAPI audio when pausing or skipping
+                        if matches!(op_id, 0x46 | 0x4B | 0x4C) {
+                            audio_out.flush();
+                        }
+                    }
                     match handle_session_cmd(
                         c,
                         &transport,
@@ -959,6 +998,36 @@ fn run_winusb_session(
                     break 'session;
                 }
                 SessionEvent::Tick => {
+                    if last_telemetry_flush.elapsed() >= Duration::from_millis(500) {
+                        let elapsed_ms = last_telemetry_flush.elapsed().as_millis().max(1) as u64;
+                        last_telemetry_flush = Instant::now();
+                        let kbps = ((win_bytes * 8) / elapsed_ms) as u32;
+                        let pps = ((win_pkts * 1000) / elapsed_ms) as u32;
+                        let peak_snap = win_peak;
+                        win_bytes = 0;
+                        win_pkts = 0;
+                        win_peak = 0.0;
+
+                        let mut g = state.lock().unwrap();
+                        g.telemetry.backend = String::from("WinUSB 2nd Dongle");
+                        g.telemetry.codec = avdtp.active_codec.label().to_string();
+                        g.telemetry.sample_rate_hz = avdtp.sample_rate;
+                        g.telemetry.bitrate_kbps = kbps;
+                        g.telemetry.packets_per_sec = pps;
+                        g.telemetry.total_packets = media_pkt_count;
+                        g.telemetry.dropped_frames = audio_out.dropped_count();
+                        g.telemetry.decoder_synced = last_synced_flag;
+                        g.telemetry.peak_level = peak_snap;
+                        g.telemetry.avrcp_ready = avctp_initialized;
+                        if let Some(ref did) = active_dev_id {
+                            if let Some(d) = g.devices.get_mut(did) {
+                                d.audio_signal_active = avdtp.streaming && peak_snap > 0.0001;
+                            }
+                        }
+                        drop(g);
+                        notify_ui(state);
+                    }
+
                     if !avctp_initialized && l2cap.is_channel_ready(ChannelKind::Avctp) {
                         if let Some(h) = acl_handle {
                             avctp_initialized = true;
@@ -1307,6 +1376,9 @@ fn run_winusb_session(
 
                                     if avdtp.streaming != last_streaming {
                                         last_streaming = avdtp.streaming;
+                                        if !avdtp.streaming {
+                                            audio_out.flush();
+                                        }
                                         if avctp_initialized {
                                             publish_avrcp_meta(media_tx, &avrcp, avdtp.streaming);
                                         }
@@ -1320,11 +1392,15 @@ fn run_winusb_session(
                             }
                             ChannelKind::AvdtpMedia => {
                                 media_pkt_count += 1;
+                                win_pkts += 1;
+                                win_bytes += payload.len() as u64;
                                 let mut diag_note = String::new();
+                                let mut synced_now = true;
                                 let (pcm, out_rate) = match avdtp.active_codec {
                                     NegotiatedCodec::Aptx => {
                                         let (p, synced, dropped) =
                                             aptx_dec.decode_payload_with_stats(&payload);
+                                        synced_now = synced;
                                         diag_note = format!(" synced={synced} dropped={dropped}");
                                         (p, avdtp.sample_rate)
                                     }
@@ -1334,6 +1410,7 @@ fn run_winusb_session(
                                                 .decode_a2dp_payload(media_bytes)
                                                 .unwrap_or((Vec::new(), avdtp.sample_rate))
                                         } else {
+                                            synced_now = false;
                                             (Vec::new(), avdtp.sample_rate)
                                         }
                                     }
@@ -1341,10 +1418,12 @@ fn run_winusb_session(
                                         if let Some(media_bytes) = strip_rtp_header(&payload) {
                                             let (p, synced, dropped) =
                                                 aptx_hd_dec.decode_payload_with_stats(media_bytes);
+                                            synced_now = synced;
                                             diag_note =
                                                 format!(" synced={synced} dropped={dropped}");
                                             (p, avdtp.sample_rate)
                                         } else {
+                                            synced_now = false;
                                             (Vec::new(), avdtp.sample_rate)
                                         }
                                     }
@@ -1353,30 +1432,39 @@ fn run_winusb_session(
                                             match aac_dec.decode_latm_payload(media_bytes) {
                                                 Ok(v) => v,
                                                 Err(e) => {
+                                                    synced_now = false;
                                                     diag_note = format!(" err={e}");
                                                     (Vec::new(), avdtp.sample_rate)
                                                 }
                                             }
                                         } else {
+                                            synced_now = false;
                                             (Vec::new(), avdtp.sample_rate)
                                         }
                                     }
                                     NegotiatedCodec::Ldac => {
                                         if let Some(media_bytes) = strip_rtp_header(&payload) {
-                                            ldac_dec.decode_a2dp_payload(media_bytes)
+                                            let out = ldac_dec.decode_a2dp_payload(media_bytes);
+                                            synced_now = !out.0.is_empty();
+                                            out
                                         } else {
+                                            synced_now = false;
                                             (Vec::new(), avdtp.sample_rate)
                                         }
                                     }
                                 };
+                                last_synced_flag = synced_now;
+                                let pkt_peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                                if pkt_peak > win_peak {
+                                    win_peak = pkt_peak;
+                                }
                                 if media_pkt_count == 1
                                     || media_pkt_count == 10
                                     || media_pkt_count == 50
                                     || media_pkt_count % 500 == 0
                                 {
-                                    let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                                     logger.line(&format!(
-                                        "Media pkt #{media_pkt_count}: codec={} raw={} [{}] samples={} sr={} peak={peak:.4}{diag_note}",
+                                        "Media pkt #{media_pkt_count}: codec={} raw={} [{}] samples={} sr={} peak={pkt_peak:.4}{diag_note}",
                                         avdtp.active_codec.label(),
                                         payload.len(),
                                         fmt_hex_prefix(&payload, 16),

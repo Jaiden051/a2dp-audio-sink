@@ -1,16 +1,19 @@
 using A2dpAudioSink.UI.Models;
 using A2dpAudioSink.UI.Services;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using System;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
-using WinRT.Interop;
 
 namespace A2dpAudioSink.UI;
 
@@ -136,6 +139,9 @@ public sealed partial class MainWindow : Window
             StatusBannerText.Text = $"Status: {state.StatusBanner}";
             HfpGlobalText.Text = $"HFP Transport: {state.HfpGlobalStatus}";
             VersionText.Text = $"Version {state.Version}";
+
+            // Debug & Status telemetry page
+            UpdateTelemetry(state);
         }
         finally
         {
@@ -283,14 +289,86 @@ public sealed partial class MainWindow : Window
     private string? CurrentDeviceId() =>
         _selectedDeviceId ?? _latestState?.Devices.FirstOrDefault()?.Id;
 
+    private void UpdateTelemetry(BridgeState state)
+    {
+        var t = state.Telemetry;
+        DbgBitrateText.Text = t.BitrateKbps > 0 ? $"{t.BitrateKbps} kbps" : "— kbps";
+        DbgCodecText.Text = string.IsNullOrWhiteSpace(t.Codec) ? "None" : t.Codec;
+        DbgRateText.Text = t.SampleRateHz > 0 ? $"{t.SampleRateHz / 1000.0:0.##} kHz" : "— Hz";
+
+        double pct = Math.Clamp(t.PeakLevel * 100.0, 0.0, 100.0);
+        DbgPeakBar.Value = pct;
+        DbgPeakText.Text = t.PeakLevel > 0.0001f
+            ? $"{20.0 * Math.Log10(t.PeakLevel):0.0} dBFS"
+            : "-∞ dBFS";
+
+        DbgPktsText.Text = $"{t.PacketsPerSec} pkts/s · {t.TotalPackets} total";
+        DbgSyncText.Text = t.TotalPackets == 0
+            ? "Idle"
+            : $"{(t.DecoderSynced ? "Locked" : "Searching")} · {t.DroppedFrames} drops";
+
+        DbgDeviceText.Text = $"Device: {t.ConnectedDevice} ({t.ConnectedMac})";
+        DbgBackendText.Text = $"Backend: {t.Backend}";
+        DbgWasapiText.Text = $"WASAPI Output: {t.WasapiFormat}";
+        DbgDongleText.Text = $"WinUSB Dongle: {t.DongleVidPid} · BD_ADDR {t.DongleBdAddr}";
+        string volTxt = state.Dongle.SyncedVolumePct is byte v ? $" · Vol {v}%" : "";
+        DbgAvrcpText.Text = $"AVRCP Control: {(t.AvrcpReady ? "Ready" : "Inactive")}{volTxt}";
+
+        string joinedLogs = string.Join(Environment.NewLine, t.RecentLogs);
+        if (DbgLogBox.Text != joinedLogs)
+        {
+            DbgLogBox.Text = joinedLogs;
+        }
+    }
+
     private void RootNav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItem is NavigationViewItem item && item.Tag is string tag)
         {
-            bool showSystem = tag == "system";
-            DevicesPanel.Visibility = showSystem ? Visibility.Collapsed : Visibility.Visible;
-            SystemPanel.Visibility = showSystem ? Visibility.Visible : Visibility.Collapsed;
+            DevicesPanel.Visibility = tag == "devices" ? Visibility.Visible : Visibility.Collapsed;
+            SystemPanel.Visibility = tag == "system" ? Visibility.Visible : Visibility.Collapsed;
+            DebugPanel.Visibility = tag == "debug" ? Visibility.Visible : Visibility.Collapsed;
         }
+    }
+
+    private void BackdropCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (BackdropCombo.SelectedItem is ComboBoxItem item && item.Tag is string tag)
+        {
+            SystemBackdrop = tag switch
+            {
+                "MicaAlt" => new MicaBackdrop { Kind = MicaKind.BaseAlt },
+                "Acrylic" => new DesktopAcrylicBackdrop(),
+                _ => new MicaBackdrop { Kind = MicaKind.Base },
+            };
+        }
+    }
+
+    private void CopyDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        if (_latestState is not BridgeState s) return;
+        var t = s.Telemetry;
+        string report =
+            $"A2DP Audio Sink v{s.Version}\n" +
+            $"Device: {t.ConnectedDevice} ({t.ConnectedMac})\n" +
+            $"Backend: {t.Backend} | Codec: {t.Codec} @ {t.SampleRateHz} Hz | {t.BitrateKbps} kbps\n" +
+            $"Packets: {t.PacketsPerSec}/s ({t.TotalPackets} total) | Sync: {t.DecoderSynced} | Drops: {t.DroppedFrames}\n" +
+            $"WASAPI: {t.WasapiFormat}\n" +
+            $"Dongle: {t.DongleVidPid} ({t.DongleBdAddr}) | AVRCP Ready: {t.AvrcpReady}\n\n" +
+            $"--- Recent Log ---\n{DbgLogBox.Text}";
+        var dp = new DataPackage();
+        dp.SetText(report);
+        Clipboard.SetContent(dp);
+    }
+
+    private void OpenLogFolder_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "A2DPAudioSink"
+        );
+        Directory.CreateDirectory(dir);
+        Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
     }
 
     private void DevicesListView_SelectionChanged(object sender, SelectionChangedEventArgs e)

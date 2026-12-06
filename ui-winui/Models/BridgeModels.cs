@@ -31,6 +31,60 @@ public sealed class BridgeState
 
     [JsonPropertyName("anyConnected")]
     public bool AnyConnected { get; set; }
+
+    [JsonPropertyName("telemetry")]
+    public BridgeTelemetry Telemetry { get; set; } = new();
+}
+
+public sealed class BridgeTelemetry
+{
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = "Idle";
+
+    [JsonPropertyName("codec")]
+    public string Codec { get; set; } = "None";
+
+    [JsonPropertyName("sampleRateHz")]
+    public uint SampleRateHz { get; set; }
+
+    [JsonPropertyName("bitrateKbps")]
+    public uint BitrateKbps { get; set; }
+
+    [JsonPropertyName("packetsPerSec")]
+    public uint PacketsPerSec { get; set; }
+
+    [JsonPropertyName("totalPackets")]
+    public ulong TotalPackets { get; set; }
+
+    [JsonPropertyName("droppedFrames")]
+    public ulong DroppedFrames { get; set; }
+
+    [JsonPropertyName("decoderSynced")]
+    public bool DecoderSynced { get; set; }
+
+    [JsonPropertyName("peakLevel")]
+    public float PeakLevel { get; set; }
+
+    [JsonPropertyName("wasapiFormat")]
+    public string WasapiFormat { get; set; } = "";
+
+    [JsonPropertyName("dongleVidPid")]
+    public string DongleVidPid { get; set; } = "None";
+
+    [JsonPropertyName("dongleBdAddr")]
+    public string DongleBdAddr { get; set; } = "None";
+
+    [JsonPropertyName("avrcpReady")]
+    public bool AvrcpReady { get; set; }
+
+    [JsonPropertyName("connectedDevice")]
+    public string ConnectedDevice { get; set; } = "None";
+
+    [JsonPropertyName("connectedMac")]
+    public string ConnectedMac { get; set; } = "None";
+
+    [JsonPropertyName("recentLogs")]
+    public List<string> RecentLogs { get; set; } = new();
 }
 
 public sealed class BridgeDevice
