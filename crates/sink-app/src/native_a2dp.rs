@@ -152,6 +152,7 @@ fn worker_loop(
             Err(e) => {
                 let mut g = state.lock().unwrap();
                 g.status_banner = format!("A2DP Watcher failed: {e}");
+                drop(g);
                 notify_ui(&state);
                 None
             }
@@ -159,6 +160,7 @@ fn worker_loop(
         Err(e) => {
             let mut g = state.lock().unwrap();
             g.status_banner = format!("AudioPlaybackConnection unavailable: {e}");
+            drop(g);
             notify_ui(&state);
             None
         }

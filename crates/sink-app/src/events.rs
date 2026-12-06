@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, BackendKind, PreferredCodec};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -146,11 +147,18 @@ impl SharedState {
 
 pub type AppStateHandle = Arc<Mutex<SharedState>>;
 
-pub fn notify_ui(state: &AppStateHandle) {
-    let hwnd_raw = {
-        let guard = state.lock().unwrap();
-        guard.ui_hwnd
-    };
+static UI_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_ui_hwnd(hwnd: isize) {
+    UI_HWND.store(hwnd, Ordering::Release);
+}
+
+pub fn get_ui_hwnd() -> isize {
+    UI_HWND.load(Ordering::Acquire)
+}
+
+pub fn notify_ui(_state: &AppStateHandle) {
+    let hwnd_raw = get_ui_hwnd();
     if hwnd_raw != 0 {
         unsafe {
             let _ = PostMessageW(

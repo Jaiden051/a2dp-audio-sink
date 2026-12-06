@@ -178,7 +178,7 @@ fn media_loop(
     while let Ok(ev) = int_rx.recv() {
         // Lazily attach app-owned SMTC once UI HWND exists (used strictly for WinUSB dongle mode)
         if app_smtc.is_none() {
-            let hwnd_raw = state.lock().unwrap().ui_hwnd;
+            let hwnd_raw = crate::events::get_ui_hwnd();
             if hwnd_raw != 0 {
                 if let Some(smtc) = get_app_smtc_for_hwnd(HWND(hwnd_raw as *mut core::ffi::c_void))
                 {
@@ -258,6 +258,7 @@ fn media_loop(
                         art_bgra: None,
                         has_session: true,
                     };
+                    drop(g);
                     notify_ui(&state);
                 }
             }
@@ -310,6 +311,7 @@ fn media_loop(
                         let mut g = state.lock().unwrap();
                         if g.now_playing.has_session {
                             g.now_playing = NowPlayingInfo::default();
+                            drop(g);
                             notify_ui(&state);
                         }
                         continue;

@@ -242,6 +242,7 @@ pub fn run_ui_loop(
         )
         .expect("CreateWindowExW failed");
 
+        crate::events::set_ui_hwnd(hwnd.0 as isize);
         {
             let mut g = state.lock().unwrap();
             g.ui_hwnd = hwnd.0 as isize;
@@ -1066,6 +1067,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            crate::events::set_ui_hwnd(0);
             remove_tray_icon(hwnd);
             UI_CTX.with(|c| {
                 c.borrow_mut().take();
