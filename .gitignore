@@ -2,3 +2,5 @@ target/
 dist/
 **/*.rs.bk
 *.pdb
+ui-winui/bin/
+ui-winui/obj/

@@ -65,7 +65,12 @@ pub fn set_start_on_boot(enable: bool) -> Result<(), String> {
         let result = if enable {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Failed to resolve executable path: {e}"))?;
-            let cmd = format!("\"{}\" --minimized", exe.display());
+            let launch_exe = exe
+                .parent()
+                .map(|p| p.join("A2dpAudioSink.UI.exe"))
+                .filter(|p| p.exists())
+                .unwrap_or(exe);
+            let cmd = format!("\"{}\" --minimized", launch_exe.display());
             let wide = to_wide_null(&cmd);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes))

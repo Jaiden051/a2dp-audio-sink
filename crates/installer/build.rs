@@ -25,6 +25,7 @@ fn main() {
     };
 
     copy_or_stub("a2dp-audio-sink.exe", "bundled_app.exe");
+    copy_or_stub("app-bundle.zip", "bundled_app.zip");
     copy_or_stub("a2dp-audio-sink-sparse.msix", "bundled_sparse.msix");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

@@ -17,9 +17,33 @@ try {
 
     $Dist = Join-Path $Root "dist"
     New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-    Copy-Item -Force (Join-Path $Root "target\release\a2dp-audio-sink.exe") (Join-Path $Dist "a2dp-audio-sink.exe")
+    $CoreExe = Join-Path $Dist "a2dp-audio-sink.exe"
+    Copy-Item -Force (Join-Path $Root "target\release\a2dp-audio-sink.exe") $CoreExe
 
-    Write-Host "4. Building Sparse MSIX package (for optional HFP Mic Passthrough)..."
+    Write-Host "4. Publishing WinUI 3 frontend (A2dpAudioSink.UI.exe)..."
+    $DotnetExe = Join-Path $env:LocalAppData "Microsoft\dotnet\dotnet.exe"
+    if (-not (Test-Path $DotnetExe)) {
+        $DotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+        if ($DotnetCmd) { $DotnetExe = $DotnetCmd.Source } else { throw ".NET 8 SDK not found" }
+    }
+    $AppStage = Join-Path $Dist "app"
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $AppStage
+    New-Item -ItemType Directory -Force -Path $AppStage | Out-Null
+
+    & $DotnetExe publish (Join-Path $Root "ui-winui\A2dpAudioSink.UI.csproj") -c Release -r win-x64 --no-self-contained -o $AppStage
+    if ($LASTEXITCODE -ne 0) { throw "WinUI 3 publish failed" }
+
+    Copy-Item -Force $CoreExe (Join-Path $AppStage "a2dp-audio-sink-core.exe")
+    $AppAssets = Join-Path $AppStage "assets"
+    New-Item -ItemType Directory -Force -Path $AppAssets | Out-Null
+    Copy-Item -Force (Join-Path $Root "assets\icon.ico") (Join-Path $AppAssets "icon.ico")
+    Copy-Item -Force (Join-Path $Root "assets\icon.png") (Join-Path $AppAssets "icon.png")
+
+    $BundleZip = Join-Path $Dist "app-bundle.zip"
+    Remove-Item -Force -ErrorAction SilentlyContinue $BundleZip
+    Compress-Archive -Path "$AppStage\*" -DestinationPath $BundleZip -CompressionLevel Optimal
+
+    Write-Host "5. Building Sparse MSIX package (for optional HFP Mic Passthrough)..."
     $MakeAppxItem = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
     $SparseDir = Join-Path $Dist "sparse_stage"
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $SparseDir
@@ -37,7 +61,7 @@ try {
     }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $SparseDir
 
-    Write-Host "5. Building standalone installer a2dp-audio-sink-setup.exe..."
+    Write-Host "6. Building standalone installer a2dp-audio-sink-setup.exe..."
     $env:SINK_BUNDLE_DIR = $Dist
     cargo build --release -p a2dp-audio-sink-setup
     if ($LASTEXITCODE -ne 0) { throw "installer release build failed" }

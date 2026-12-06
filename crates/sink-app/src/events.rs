@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, BackendKind, PreferredCodec};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -169,6 +170,7 @@ impl SharedState {
 pub type AppStateHandle = Arc<Mutex<SharedState>>;
 
 static UI_HWND: AtomicIsize = AtomicIsize::new(0);
+static BRIDGE_WAKE_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
 pub fn set_ui_hwnd(hwnd: isize) {
     UI_HWND.store(hwnd, Ordering::Release);
@@ -176,6 +178,14 @@ pub fn set_ui_hwnd(hwnd: isize) {
 
 pub fn get_ui_hwnd() -> isize {
     UI_HWND.load(Ordering::Acquire)
+}
+
+pub fn set_bridge_wake(tx: Sender<()>) {
+    *BRIDGE_WAKE_TX.lock().unwrap() = Some(tx);
+}
+
+pub fn clear_bridge_wake() {
+    *BRIDGE_WAKE_TX.lock().unwrap() = None;
 }
 
 pub fn notify_ui(_state: &AppStateHandle) {
@@ -189,6 +199,9 @@ pub fn notify_ui(_state: &AppStateHandle) {
                 LPARAM(0),
             );
         }
+    }
+    if let Some(tx) = BRIDGE_WAKE_TX.lock().unwrap().as_ref() {
+        let _ = tx.send(());
     }
 }
 

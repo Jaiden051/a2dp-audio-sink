@@ -2,6 +2,7 @@
 
 mod a2dp_audio_diag;
 mod autostart;
+mod bridge;
 mod config;
 mod events;
 mod hfp;
@@ -80,7 +81,34 @@ fn main() {
         std::process::exit(run_self_test());
     }
 
+    let bridge_mode = args.iter().any(|a| a == "--bridge");
     let start_minimized = args.iter().any(|a| a == "--minimized");
+
+    if bridge_mode {
+        let mut cfg = AppConfig::load();
+        cfg.start_on_boot = autostart::is_start_on_boot_enabled();
+        let state = Arc::new(Mutex::new(SharedState::new(cfg)));
+        let hfp_tx = hfp::spawn_hfp_worker(state.clone());
+        let native_tx = native_a2dp::spawn_native_a2dp_worker(state.clone(), hfp_tx.clone());
+
+        let (winusb_fwd_tx, winusb_fwd_rx) = std::sync::mpsc::channel();
+        let media_tx = media_smtc::spawn_media_worker(state.clone(), winusb_fwd_tx);
+        let winusb_tx = winusb_bt::spawn_winusb_worker(state.clone(), media_tx.clone());
+        let winusb_tx_clone = winusb_tx.clone();
+        std::thread::Builder::new()
+            .name("winusb-cmd-fwd".into())
+            .spawn(move || {
+                while let Ok(cmd) = winusb_fwd_rx.recv() {
+                    if winusb_tx_clone.send(cmd).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        bridge::run_bridge_loop(state, native_tx, media_tx, hfp_tx, winusb_tx);
+        return;
+    }
 
     // Enforce single instance; if already running, bring existing window to front.
     unsafe {

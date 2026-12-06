@@ -24,7 +24,7 @@
   <Applications>
     <Application
       Id="A2DPAudioSink"
-      Executable="a2dp-audio-sink.exe"
+      Executable="A2dpAudioSink.UI.exe"
       EntryPoint="Windows.FullTrustApplication"
       uap10:RuntimeBehavior="packagedClassicApp"
       uap10:TrustLevel="mediumIL">

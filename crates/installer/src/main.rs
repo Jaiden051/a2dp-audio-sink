@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const BUNDLED_APP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled_app.exe"));
+const BUNDLED_BUNDLE_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled_app.zip"));
 const BUNDLED_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled_icon.ico"));
 const BUNDLED_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled_icon.png"));
 const BUNDLED_MANIFEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled_manifest.xml"));
@@ -186,12 +187,46 @@ struct InstallOpts {
     launch_after: bool,
 }
 
+fn extract_bundle_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<bool, String> {
+    if zip_bytes == b"PLACEHOLDER_STUB" || zip_bytes.len() < 4 || &zip_bytes[..2] != b"PK" {
+        return Ok(false);
+    }
+    let cursor = std::io::Cursor::new(zip_bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("Invalid app-bundle.zip: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Zip entry {i} error: {e}"))?;
+        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = dest_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Failed creating dir {}: {e}", out_path.display()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating parent {}: {e}", parent.display()))?;
+            }
+            let mut out_file = fs::File::create(&out_path)
+                .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+        }
+    }
+    Ok(true)
+}
+
 fn perform_install(opts: &InstallOpts) -> Result<String, String> {
-    // Stop any running instance silently before overwriting
-    let _ = Command::new("taskkill")
-        .args(["/IM", "a2dp-audio-sink.exe", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    // Stop any running instances silently before overwriting
+    for proc_name in ["A2dpAudioSink.UI.exe", "a2dp-audio-sink-core.exe", "a2dp-audio-sink.exe"] {
+        let _ = Command::new("taskkill")
+            .args(["/IM", proc_name, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     fs::create_dir_all(&opts.install_dir)
         .map_err(|e| format!("Failed to create install dir: {e}"))?;
@@ -199,13 +234,20 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
     fs::create_dir_all(&assets_dir)
         .map_err(|e| format!("Failed to create assets dir: {e}"))?;
 
-    let exe_path = opts.install_dir.join("a2dp-audio-sink.exe");
+    let used_bundle = extract_bundle_zip(BUNDLED_BUNDLE_ZIP, &opts.install_dir)?;
+    let ui_exe = opts.install_dir.join("A2dpAudioSink.UI.exe");
+    let exe_path = if used_bundle && ui_exe.exists() {
+        ui_exe
+    } else {
+        let legacy = opts.install_dir.join("a2dp-audio-sink.exe");
+        fs::write(&legacy, BUNDLED_APP).map_err(|e| format!("Write exe failed: {e}"))?;
+        legacy
+    };
     let ico_path = opts.install_dir.join("icon.ico");
     let png_path = assets_dir.join("icon.png");
     let manifest_path = opts.install_dir.join("AppxManifest.xml");
     let uninstall_path = opts.install_dir.join("uninstall.exe");
 
-    fs::write(&exe_path, BUNDLED_APP).map_err(|e| format!("Write exe failed: {e}"))?;
     fs::write(&ico_path, BUNDLED_ICO).map_err(|e| format!("Write icon.ico failed: {e}"))?;
     fs::write(&png_path, BUNDLED_PNG).map_err(|e| format!("Write icon.png failed: {e}"))?;
     fs::write(&manifest_path, BUNDLED_MANIFEST)
@@ -244,7 +286,7 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
         let res: Result<(), String> = (|| {
             write_reg_sz(hkey, "DisplayName", "A2DP Audio Sink")?;
             write_reg_sz(hkey, "Publisher", "Jaiden051")?;
-            write_reg_sz(hkey, "DisplayVersion", "0.1.0")?;
+            write_reg_sz(hkey, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
             write_reg_sz(hkey, "DisplayIcon", &ico_path.to_string_lossy())?;
             write_reg_sz(hkey, "InstallLocation", &opts.install_dir.to_string_lossy())?;
             write_reg_sz(hkey, "UninstallString", &uninstall_cmd)?;
@@ -315,10 +357,12 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
 }
 
 fn perform_uninstall(silent: bool, install_dir_override: Option<PathBuf>) -> Result<String, String> {
-    let _ = Command::new("taskkill")
-        .args(["/IM", "a2dp-audio-sink.exe", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    for proc_name in ["A2dpAudioSink.UI.exe", "a2dp-audio-sink-core.exe", "a2dp-audio-sink.exe"] {
+        let _ = Command::new("taskkill")
+            .args(["/IM", proc_name, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     // Remove Start on Boot & Uninstall registry entries
     unsafe {
@@ -470,7 +514,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
         )
         .expect("CreateWindowExW setup");
 
-        let _ = make_child(hwnd, "STATIC", "Install A2DP Audio Sink (v0.1.0)", 0, 20, 16, 420, 24, 0, font_bold);
+        let _ = make_child(hwnd, "STATIC", concat!("Install A2DP Audio Sink (v", env!("CARGO_PKG_VERSION"), ")"), 0, 20, 16, 420, 24, 0, font_bold);
         let _ = make_child(hwnd, "STATIC", "Destination Folder:", 0, 20, 48, 200, 20, 0, font_regular);
         let edit_dir = make_child(
             hwnd,
