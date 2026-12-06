@@ -73,7 +73,8 @@ fn find_target_session(
                 .SourceAppUserModelId()
                 .map(|x| x.to_string())
                 .unwrap_or_default();
-            if app_id.contains("A2DPAudioSink") {
+            let app_lower = app_id.to_lowercase();
+            if app_lower.contains("a2dpaudiosink") || app_lower.contains("a2dp-audio-sink") {
                 continue;
             }
             if is_bluetooth_or_remote_session(&app_id) {
@@ -90,7 +91,11 @@ fn find_target_session(
             .SourceAppUserModelId()
             .map(|x| x.to_string())
             .unwrap_or_default();
-        if !app_id.contains("A2DPAudioSink") && is_bluetooth_or_remote_session(&app_id) {
+        let app_lower = app_id.to_lowercase();
+        if !app_lower.contains("a2dpaudiosink")
+            && !app_lower.contains("a2dp-audio-sink")
+            && is_bluetooth_or_remote_session(&app_id)
+        {
             return Some(cur);
         }
     }

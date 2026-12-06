@@ -1,15 +1,25 @@
 use crate::autostart;
 use crate::config::{BackendKind, DeviceConfig, PreferredCodec};
 use crate::events::{
-    clear_bridge_wake, set_bridge_wake, AppStateHandle, ConnectionStatus, HfpCommand,
+    clear_bridge_wake, set_bridge_wake, set_ui_hwnd, AppStateHandle, ConnectionStatus, HfpCommand,
     MediaCommand, NativeCommand, WinUsbCommand,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, TranslateMessage, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -344,6 +354,84 @@ fn save_device_change<F: FnOnce(&mut DeviceConfig)>(
     updated
 }
 
+unsafe extern "system" fn smtc_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn spawn_smtc_host_window() -> (isize, Option<std::thread::JoinHandle<()>>) {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<isize>(1);
+    let handle = std::thread::Builder::new()
+        .name("bridge-smtc-hwnd".into())
+        .spawn(move || unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = wide_z("BTBridgeSmtcHost");
+            let title = wide_z("BT Bridge");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(smtc_host_wnd_proc),
+                hInstance: HINSTANCE(hinst.0),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                HINSTANCE(hinst.0),
+                None,
+            );
+            let hwnd = match hwnd {
+                Ok(h) => h,
+                Err(_) => {
+                    let _ = ready_tx.send(0);
+                    return;
+                }
+            };
+            let raw = hwnd.0 as isize;
+            set_ui_hwnd(raw);
+            let _ = ready_tx.send(raw);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            set_ui_hwnd(0);
+        })
+        .ok();
+
+    let hwnd_raw = ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or(0);
+    (hwnd_raw, handle)
+}
+
 pub fn run_bridge_loop(
     state: AppStateHandle,
     native_tx: Sender<NativeCommand>,
@@ -351,6 +439,7 @@ pub fn run_bridge_loop(
     hfp_tx: Sender<HfpCommand>,
     winusb_tx: Sender<WinUsbCommand>,
 ) {
+    let (smtc_hwnd, smtc_handle) = spawn_smtc_host_window();
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     set_bridge_wake(wake_tx.clone());
     let stop = Arc::new(AtomicBool::new(false));
@@ -428,6 +517,20 @@ pub fn run_bridge_loop(
     let _ = winusb_tx.send(WinUsbCommand::DisconnectAll);
     let _ = hfp_tx.send(HfpCommand::DisconnectAll);
     std::thread::sleep(Duration::from_millis(120));
+    if smtc_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(smtc_hwnd as *mut core::ffi::c_void),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+    set_ui_hwnd(0);
+    if let Some(h) = smtc_handle {
+        let _ = h.join();
+    }
     if let Some(h) = pub_handle {
         let _ = h.join();
     }
