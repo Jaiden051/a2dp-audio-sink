@@ -4,7 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:models="using:A2dpAudioSink.UI.Models"
-    Title="A2DP Audio Sink">
+    Title="BT Bridge">
 
     <Window.SystemBackdrop>
         <MicaBackdrop Kind="Base" />
@@ -21,7 +21,7 @@
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                 <Image Source="ms-appx:///assets/icon.png" Width="18" Height="18" />
                 <TextBlock
-                    Text="A2DP Audio Sink"
+                    Text="BT Bridge"
                     Style="{StaticResource CaptionTextBlockStyle}"
                     VerticalAlignment="Center" />
             </StackPanel>
@@ -370,7 +370,7 @@
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                         <TextBlock Text="Auto-Connect on Startup" Style="{StaticResource BodyTextBlockStyle}" />
                                         <TextBlock
-                                            Text="Automatically initiate an audio sink connection when A2DP Audio Sink starts"
+                                            Text="Automatically initiate an audio sink connection when BT Bridge starts"
                                             Style="{StaticResource CaptionTextBlockStyle}"
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
@@ -483,7 +483,7 @@
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                     <TextBlock Text="Start on Windows Boot" Style="{StaticResource BodyTextBlockStyle}" />
                                     <TextBlock
-                                        Text="Launch A2DP Audio Sink minimized in the system tray when signing in"
+                                        Text="Launch BT Bridge minimized in the system tray when signing in"
                                         Style="{StaticResource CaptionTextBlockStyle}"
                                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 </StackPanel>

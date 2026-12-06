@@ -495,7 +495,7 @@ pub fn init_controller_discoverable(
         hci_q,
         evt_buf_len,
         hci::HCI_WRITE_LOCAL_NAME,
-        &hci::build_write_local_name("A2DP Audio Sink"),
+        &hci::build_write_local_name("BT Bridge"),
         1500,
     )?;
 
@@ -525,7 +525,7 @@ pub fn init_controller_discoverable(
         hci_q,
         evt_buf_len,
         hci::HCI_WRITE_EXTENDED_INQUIRY_RESPONSE,
-        &hci::build_eir_audio_sink("A2DP Audio Sink"),
+        &hci::build_eir_audio_sink("BT Bridge"),
         1500,
     )?;
 
@@ -828,7 +828,7 @@ fn run_winusb_session(
     } else {
         let mut g = state.lock().unwrap();
         g.status_banner = format!(
-            "WinUSB ({local_bd_addr}): discoverable as 'A2DP Audio Sink' — pair from phone"
+            "WinUSB ({local_bd_addr}): discoverable as 'BT Bridge' — pair from phone"
         );
         drop(g);
         notify_ui(state);
@@ -1150,11 +1150,11 @@ fn run_winusb_session(
                                 }
                                 g.status_banner = if status == 0x06 || status == 0x05 {
                                     format!(
-                                        "WinUSB ({local_bd_addr}): stale link key — unpair PC on phone, then pair 'A2DP Audio Sink'"
+                                        "WinUSB ({local_bd_addr}): stale link key — unpair PC on phone, then pair 'BT Bridge'"
                                     )
                                 } else {
                                     format!(
-                                        "WinUSB ({local_bd_addr}): waiting as 'A2DP Audio Sink' (conn status 0x{status:02X})"
+                                        "WinUSB ({local_bd_addr}): waiting as 'BT Bridge' (conn status 0x{status:02X})"
                                     )
                                 };
                                 drop(g);
@@ -1206,7 +1206,7 @@ fn run_winusb_session(
                             let mut g = state.lock().unwrap();
                             if !g.status_banner.contains("Stale phone pairing key") {
                                 g.status_banner = format!(
-                                    "WinUSB ({local_bd_addr}): disconnected (0x{reason:02X}) — listening as 'A2DP Audio Sink'"
+                                    "WinUSB ({local_bd_addr}): disconnected (0x{reason:02X}) — listening as 'BT Bridge'"
                                 );
                             }
                             drop(g);
@@ -1224,7 +1224,7 @@ fn run_winusb_session(
                             } else if status == 0x06 || status == 0x05 {
                                 let mut g = state.lock().unwrap();
                                 g.status_banner = String::from(
-                                    "WinUSB: Stale phone pairing key — unpair PC on phone, then pair 'A2DP Audio Sink'",
+                                    "WinUSB: Stale phone pairing key — unpair PC on phone, then pair 'BT Bridge'",
                                 );
                                 drop(g);
                                 notify_ui(state);

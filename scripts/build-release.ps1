@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 try {
-    Write-Host "1. Generating monochrome icon assets..."
+    Write-Host "1. Generating BT Bridge icon assets..."
     cargo run -p icon-gen -- assets
     if ($LASTEXITCODE -ne 0) { throw "icon-gen failed" }
 
@@ -37,6 +37,7 @@ try {
     $AppAssets = Join-Path $AppStage "assets"
     New-Item -ItemType Directory -Force -Path $AppAssets | Out-Null
     Copy-Item -Force (Join-Path $Root "assets\icon.ico") (Join-Path $AppAssets "icon.ico")
+    Copy-Item -Force (Join-Path $Root "assets\icon_connected.ico") (Join-Path $AppAssets "icon_connected.ico")
     Copy-Item -Force (Join-Path $Root "assets\icon.png") (Join-Path $AppAssets "icon.png")
 
     $BundleZip = Join-Path $Dist "app-bundle.zip"

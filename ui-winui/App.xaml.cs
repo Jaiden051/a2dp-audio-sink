@@ -62,7 +62,7 @@ public partial class App : Application
             _singleInstanceMutex = new Mutex(true, "Local\\A2DPAudioSink_WinUI_SingleInstance", out bool createdNew);
             if (!createdNew)
             {
-                var existing = FindWindowW(null, "A2DP Audio Sink");
+                var existing = FindWindowW(null, "BT Bridge");
                 if (existing != IntPtr.Zero)
                 {
                     ShowWindow(existing, SwRestore);

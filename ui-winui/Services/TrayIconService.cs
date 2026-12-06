@@ -132,7 +132,8 @@ public sealed class TrayIconService : IDisposable
 
     private readonly WndProcDelegate _wndProcDelegate;
     private readonly IntPtr _hwnd;
-    private readonly IntPtr _hIcon;
+    private readonly IntPtr _hIconIdle;
+    private readonly IntPtr _hIconConnected;
     private BridgeState? _state;
 
     public event Action? OpenRequested;
@@ -154,14 +155,18 @@ public sealed class TrayIconService : IDisposable
         RegisterClassExW(ref wc);
 
         // HWND_MESSAGE (-3) for hidden tray callback window
-        _hwnd = CreateWindowExW(0, className, "A2DP Tray", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, hInst, IntPtr.Zero);
+        _hwnd = CreateWindowExW(0, className, "BT Bridge Tray", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, hInst, IntPtr.Zero);
 
         var icoPath = Path.Combine(AppContext.BaseDirectory, "assets", "icon.ico");
-        _hIcon = File.Exists(icoPath)
+        _hIconIdle = File.Exists(icoPath)
             ? LoadImageW(IntPtr.Zero, icoPath, ImageIcon, 16, 16, LrLoadFromFile)
             : IntPtr.Zero;
+        var icoConnPath = Path.Combine(AppContext.BaseDirectory, "assets", "icon_connected.ico");
+        _hIconConnected = File.Exists(icoConnPath)
+            ? LoadImageW(IntPtr.Zero, icoConnPath, ImageIcon, 16, 16, LrLoadFromFile)
+            : IntPtr.Zero;
 
-        var nid = CreateNotifyData("A2DP Audio Sink — Ready");
+        var nid = CreateNotifyData("BT Bridge — Ready", _hIconIdle);
         Shell_NotifyIconW(NimAdd, ref nid);
     }
 
@@ -169,14 +174,15 @@ public sealed class TrayIconService : IDisposable
     {
         _state = state;
         string tip = state.AnyConnected
-            ? "A2DP Audio Sink — Connected"
-            : "A2DP Audio Sink — Ready";
+            ? "BT Bridge — Connected"
+            : "BT Bridge — Ready";
         if (tip.Length > 120) tip = tip[..120];
-        var nid = CreateNotifyData(tip);
+        IntPtr icon = state.AnyConnected && _hIconConnected != IntPtr.Zero ? _hIconConnected : _hIconIdle;
+        var nid = CreateNotifyData(tip, icon);
         Shell_NotifyIconW(NimModify, ref nid);
     }
 
-    private NotifyIconData CreateNotifyData(string tip)
+    private NotifyIconData CreateNotifyData(string tip, IntPtr icon)
     {
         return new NotifyIconData
         {
@@ -185,7 +191,7 @@ public sealed class TrayIconService : IDisposable
             uID = 1,
             uFlags = NifMessage | NifIcon | NifTip,
             uCallbackMessage = WmTrayCallback,
-            hIcon = _hIcon,
+            hIcon = icon,
             szTip = tip,
             szInfo = "",
             szInfoTitle = "",
@@ -242,7 +248,7 @@ public sealed class TrayIconService : IDisposable
             AppendMenuW(menu, MfString, new UIntPtr(CmdNext), "Media: Next");
             AppendMenuW(menu, MfString, new UIntPtr(CmdPrev), "Media: Previous");
             AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
-            AppendMenuW(menu, MfString, new UIntPtr(CmdOpenWindow), "Open A2DP Audio Sink");
+            AppendMenuW(menu, MfString, new UIntPtr(CmdOpenWindow), "Open BT Bridge");
             AppendMenuW(menu, MfString, new UIntPtr(CmdExit), "Exit");
 
             GetCursorPos(out var pt);
@@ -298,9 +304,10 @@ public sealed class TrayIconService : IDisposable
 
     public void Dispose()
     {
-        var nid = CreateNotifyData("");
+        var nid = CreateNotifyData("", IntPtr.Zero);
         Shell_NotifyIconW(NimDelete, ref nid);
         if (_hwnd != IntPtr.Zero) DestroyWindow(_hwnd);
-        if (_hIcon != IntPtr.Zero) DestroyIcon(_hIcon);
+        if (_hIconIdle != IntPtr.Zero) DestroyIcon(_hIconIdle);
+        if (_hIconConnected != IntPtr.Zero) DestroyIcon(_hIconConnected);
     }
 }

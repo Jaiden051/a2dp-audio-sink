@@ -98,23 +98,31 @@ fn default_install_dir() -> PathBuf {
     base.join("Programs").join("A2DPAudioSink")
 }
 
+fn shortcut_path(in_start_menu: bool, name: &str) -> PathBuf {
+    if in_start_menu {
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join(name)
+    } else {
+        let profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        profile.join("Desktop").join(name)
+    }
+}
+
 fn start_menu_shortcut_path() -> PathBuf {
-    let appdata = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    appdata
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("A2DP Audio Sink.lnk")
+    shortcut_path(true, "BT Bridge.lnk")
 }
 
 fn desktop_shortcut_path() -> PathBuf {
-    let profile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    profile.join("Desktop").join("A2DP Audio Sink.lnk")
+    shortcut_path(false, "BT Bridge.lnk")
 }
 
 fn create_shortcut(lnk_path: &Path, target: &Path, args: &str, icon: &Path) -> Result<(), String> {
@@ -259,6 +267,10 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
             .map_err(|e| format!("Copy uninstaller failed: {e}"))?;
     }
 
+    // Remove legacy A2DP Audio Sink shortcuts when upgrading to BT Bridge
+    let _ = fs::remove_file(shortcut_path(true, "A2DP Audio Sink.lnk"));
+    let _ = fs::remove_file(shortcut_path(false, "A2DP Audio Sink.lnk"));
+
     create_shortcut(&start_menu_shortcut_path(), &exe_path, "", &ico_path)?;
     if opts.create_desktop_shortcut {
         let _ = create_shortcut(&desktop_shortcut_path(), &exe_path, "", &ico_path);
@@ -284,7 +296,7 @@ fn perform_install(opts: &InstallOpts) -> Result<String, String> {
 
         let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_path.display());
         let res: Result<(), String> = (|| {
-            write_reg_sz(hkey, "DisplayName", "A2DP Audio Sink")?;
+            write_reg_sz(hkey, "DisplayName", "BT Bridge")?;
             write_reg_sz(hkey, "Publisher", "Jaiden051")?;
             write_reg_sz(hkey, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
             write_reg_sz(hkey, "DisplayIcon", &ico_path.to_string_lossy())?;
@@ -380,6 +392,8 @@ fn perform_uninstall(silent: bool, install_dir_override: Option<PathBuf>) -> Res
 
     let _ = fs::remove_file(start_menu_shortcut_path());
     let _ = fs::remove_file(desktop_shortcut_path());
+    let _ = fs::remove_file(shortcut_path(true, "A2DP Audio Sink.lnk"));
+    let _ = fs::remove_file(shortcut_path(false, "A2DP Audio Sink.lnk"));
 
     // Best-effort Sparse Package cleanup
     let _ = Command::new("powershell.exe")
@@ -419,8 +433,8 @@ fn perform_uninstall(silent: bool, install_dir_override: Option<PathBuf>) -> Res
         .spawn();
 
     if !silent {
-        let msg = wide("A2DP Audio Sink has been uninstalled.");
-        let ttl = wide("A2DP Audio Sink Uninstall");
+        let msg = wide("BT Bridge has been uninstalled.");
+        let ttl = wide("BT Bridge Uninstall");
         unsafe {
             let _ = MessageBoxW(None, PCWSTR(msg.as_ptr()), PCWSTR(ttl.as_ptr()), MB_OK | MB_ICONINFORMATION);
         }
@@ -497,7 +511,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
         let font_regular = CreateFontW(15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, PCWSTR(face.as_ptr()));
         let font_bold = CreateFontW(17, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, PCWSTR(face.as_ptr()));
 
-        let title = wide("A2DP Audio Sink Setup");
+        let title = wide("BT Bridge Setup");
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(cls.as_ptr()),
@@ -514,7 +528,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
         )
         .expect("CreateWindowExW setup");
 
-        let _ = make_child(hwnd, "STATIC", concat!("Install A2DP Audio Sink (v", env!("CARGO_PKG_VERSION"), ")"), 0, 20, 16, 420, 24, 0, font_bold);
+        let _ = make_child(hwnd, "STATIC", concat!("Install BT Bridge (v", env!("CARGO_PKG_VERSION"), ")"), 0, 20, 16, 420, 24, 0, font_bold);
         let _ = make_child(hwnd, "STATIC", "Destination Folder:", 0, 20, 48, 200, 20, 0, font_regular);
         let edit_dir = make_child(
             hwnd,
@@ -543,7 +557,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
         let chk_boot = make_child(
             hwnd,
             "BUTTON",
-            "Start A2DP Audio Sink on Windows Boot",
+            "Start BT Bridge on Windows Boot",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             20,
             132,
@@ -567,7 +581,7 @@ fn run_setup_gui(initial_dir: PathBuf) {
         let chk_launch = make_child(
             hwnd,
             "BUTTON",
-            "Launch A2DP Audio Sink after install",
+            "Launch BT Bridge after install",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             20,
             184,

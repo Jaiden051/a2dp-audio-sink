@@ -36,7 +36,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
 
-        AppWindow.Title = "A2DP Audio Sink";
+        AppWindow.Title = "BT Bridge";
         AppWindow.Resize(new SizeInt32(840, 680));
         string icoPath = Path.Combine(AppContext.BaseDirectory, "assets", "icon.ico");
         if (File.Exists(icoPath))
@@ -355,7 +355,7 @@ public sealed partial class MainWindow : Window
         if (_latestState is not BridgeState s) return;
         var t = s.Telemetry;
         string report =
-            $"A2DP Audio Sink v{s.Version}\n" +
+            $"BT Bridge v{s.Version}\n" +
             $"Device: {t.ConnectedDevice} ({t.ConnectedMac})\n" +
             $"Backend: {t.Backend} | Codec: {t.Codec} @ {t.SampleRateHz} Hz | {t.BitrateKbps} kbps\n" +
             $"Packets: {t.PacketsPerSec}/s ({t.TotalPackets} total) | Sync: {t.DecoderSynced} | Drops: {t.DroppedFrames}\n" +

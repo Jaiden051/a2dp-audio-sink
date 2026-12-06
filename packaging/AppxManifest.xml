@@ -10,7 +10,7 @@
     Publisher="CN=Jaiden051"
     Version="0.2.0.0" />
   <Properties>
-    <DisplayName>A2DP Audio Sink</DisplayName>
+    <DisplayName>BT Bridge</DisplayName>
     <PublisherDisplayName>Jaiden051</PublisherDisplayName>
     <Logo>assets\icon.png</Logo>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
@@ -29,8 +29,8 @@
       uap10:RuntimeBehavior="packagedClassicApp"
       uap10:TrustLevel="mediumIL">
       <uap:VisualElements
-        DisplayName="A2DP Audio Sink"
-        Description="Windows Bluetooth A2DP Audio Sink Tray Utility"
+        DisplayName="BT Bridge"
+        Description="Windows Bluetooth Hi-Res Audio Bridge"
         BackgroundColor="#121212"
         Square150x150Logo="assets\icon.png"
         Square44x44Logo="assets\icon.png" />

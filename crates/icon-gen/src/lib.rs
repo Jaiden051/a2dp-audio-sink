@@ -2,46 +2,37 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// Black-and-white vector SVG depicting the Bluetooth rune on the left
-/// paired with a smartphone on the right displaying a beamed music note on its screen.
+/// Vector SVG for the "BT Bridge" Hi-Res Node app icon:
+/// deep slate Fluent squircle, cyan/teal chevron bridge brackets, and 3-bar audio core.
 pub fn build_svg(connected: bool) -> String {
     let badge = if connected {
-        // Monochrome high-contrast active link dot + outer ring at top-left of phone
         r##"
-  <circle cx="96" cy="40" r="14" fill="#FFFFFF" stroke="#000000" stroke-width="6"/>
-  <circle cx="96" cy="40" r="6" fill="#000000"/>"##
+  <circle cx="212" cy="44" r="22" fill="#10B981" stroke="#0F172A" stroke-width="8"/>"##
     } else {
         ""
     };
 
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- Crisp monochrome rounded tile for visibility on both light and dark Windows taskbars -->
-  <rect x="10" y="10" width="236" height="236" rx="44" fill="#FFFFFF" stroke="#000000" stroke-width="14"/>
-
-  <!-- Left: Classic Bluetooth bind-rune (black strokes, flat monochrome) -->
-  <g fill="none" stroke="#000000" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
-    <polyline points="46,90 100,146 72,178 72,78 100,110 46,166"/>
-  </g>
-
-  <!-- Right: Smartphone outline with dark screen and white beamed music note -->
-  <rect x="122" y="38" width="96" height="180" rx="18" fill="#FFFFFF" stroke="#000000" stroke-width="12"/>
-  <!-- Earpiece speaker bar -->
-  <line x1="158" y1="53" x2="182" y2="53" stroke="#000000" stroke-width="6" stroke-linecap="round"/>
-  <!-- Phone screen -->
-  <rect x="134" y="65" width="72" height="122" rx="6" fill="#000000"/>
-  <!-- Home indicator pill -->
-  <line x1="158" y1="202" x2="182" y2="202" stroke="#000000" stroke-width="6" stroke-linecap="round"/>
-
-  <!-- Beamed music note (♫) inside phone screen -->
-  <g fill="#FFFFFF" stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
-    <!-- Left and right stems + top beam -->
-    <path d="M161 143 V103 L191 96 V136" fill="none" stroke="#FFFFFF" stroke-width="7"/>
-    <polygon points="157.5,101 194.5,92.5 194.5,103 157.5,111.5" stroke="none"/>
-    <!-- Left and right noteheads -->
-    <ellipse cx="154" cy="146" rx="10.5" ry="8" transform="rotate(-18 154 146)" stroke="none"/>
-    <ellipse cx="184" cy="139" rx="10.5" ry="8" transform="rotate(-18 184 139)" stroke="none"/>
-  </g>{badge}
+  <defs>
+    <linearGradient id="bg" x1="28" y1="16" x2="228" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="48" y1="56" x2="208" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="58" fill="url(#bg)"/>
+  <rect x="12.5" y="12.5" width="231" height="231" rx="55.5" fill="none" stroke="url(#accent)" stroke-opacity="0.65" stroke-width="5"/>
+  <!-- Left & right geometric bridge chevrons -->
+  <path d="M82 74 L44 128 L82 182" fill="none" stroke="url(#accent)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M174 74 L212 128 L174 182" fill="none" stroke="url(#accent)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Centered 3-bar hi-res audio core -->
+  <rect x="93" y="104" width="16" height="48" rx="8" fill="#FFFFFF"/>
+  <rect x="120" y="76" width="16" height="104" rx="8" fill="url(#accent)"/>
+  <rect x="147" y="104" width="16" height="48" rx="8" fill="#FFFFFF"/>{badge}
 </svg>
 "##
     )
@@ -56,7 +47,7 @@ fn render_svg_rgba(svg_str: &str, size: u32) -> Result<Vec<u8>, Box<dyn std::err
     let transform = tiny_skia::Transform::from_scale(sx, sy);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // Enforce pure monochrome grayscale while preserving anti-aliased alpha.
+    // Unpremultiply tiny-skia premultiplied RGBA to straight RGBA for PNG/ICO output.
     let mut rgba = pixmap.take();
     for px in rgba.chunks_exact_mut(4) {
         let a = px[3] as u32;
@@ -64,15 +55,10 @@ fn render_svg_rgba(svg_str: &str, size: u32) -> Result<Vec<u8>, Box<dyn std::err
             px[0] = 0;
             px[1] = 0;
             px[2] = 0;
-        } else {
-            // Unpremultiply, convert luminance to strict gray, leave straight RGBA for PNG
-            let r = ((px[0] as u32 * 255) / a).min(255);
-            let g = ((px[1] as u32 * 255) / a).min(255);
-            let b = ((px[2] as u32 * 255) / a).min(255);
-            let lum = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
-            px[0] = lum;
-            px[1] = lum;
-            px[2] = lum;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255) / a).min(255) as u8;
         }
     }
     Ok(rgba)
@@ -147,18 +133,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rendered_icon_is_strictly_monochrome() {
+    fn rendered_icon_has_hi_res_node_colors() {
         let rgba = render_svg_rgba(&build_svg(false), 64).expect("render");
         assert_eq!(rgba.len(), 64 * 64 * 4);
         let mut non_empty = 0usize;
+        let mut has_cyan_accent = false;
         for px in rgba.chunks_exact(4) {
-            assert_eq!(px[0], px[1]);
-            assert_eq!(px[1], px[2]);
             if px[3] > 0 {
                 non_empty += 1;
+                if px[2] > px[0].saturating_add(40) && px[1] > 140 {
+                    has_cyan_accent = true;
+                }
             }
         }
         assert!(non_empty > 500);
+        assert!(has_cyan_accent);
     }
 
     #[test]
