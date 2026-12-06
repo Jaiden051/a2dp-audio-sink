@@ -14,7 +14,7 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
         // SDP_ServiceSearchRequest (0x02)
         0x02 => {
             let mut handles: Vec<u32> = Vec::new();
-            if contains_uuid16(body_params, 0x0100) {
+            if contains_uuid16(body_params, 0x0100) || contains_uuid16(body_params, 0x1002) {
                 handles.extend_from_slice(&[0x0001_0001, 0x0001_0002, 0x0001_0003]);
             } else {
                 if contains_uuid16(body_params, 0x110B) || contains_uuid16(body_params, 0x110D) {
@@ -41,14 +41,14 @@ pub fn handle_sdp_request(pdu: &[u8]) -> Option<Vec<u8>> {
             // Search pattern sits before MaxAttributeByteCount; slice out just the DES pattern if valid
             let pattern = extract_search_pattern(body_params);
             let mut attr_list = Vec::new();
-            let all_l2cap = contains_uuid16(pattern, 0x0100);
-            if all_l2cap || contains_uuid16(pattern, 0x110B) || contains_uuid16(pattern, 0x110D) {
+            let all_services = contains_uuid16(pattern, 0x0100) || contains_uuid16(pattern, 0x1002);
+            if all_services || contains_uuid16(pattern, 0x110B) || contains_uuid16(pattern, 0x110D) {
                 attr_list.extend_from_slice(&build_a2dp_sink_record());
             }
-            if all_l2cap || contains_uuid16(pattern, 0x110E) || contains_uuid16(pattern, 0x110F) {
+            if all_services || contains_uuid16(pattern, 0x110E) || contains_uuid16(pattern, 0x110F) {
                 attr_list.extend_from_slice(&build_avrcp_ct_record());
             }
-            if all_l2cap || contains_uuid16(pattern, 0x110C) {
+            if all_services || contains_uuid16(pattern, 0x110C) {
                 attr_list.extend_from_slice(&build_avrcp_tg_record());
             }
             let seq = wrap_seq(&attr_list);
@@ -143,6 +143,8 @@ fn build_a2dp_sink_record() -> Vec<u8> {
         0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x19, 0x35, 0x06,
         0x19, 0x00, 0x19, 0x09, 0x01, 0x03,
     ]);
+    // BrowseGroupList (0x0005): PublicBrowseRoot (0x1002)
+    attrs.extend_from_slice(&[0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02]);
     // BluetoothProfileDescriptorList: A2DP (0x110D, v1.3=0x0103)
     attrs.extend_from_slice(&[
         0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0D, 0x09, 0x01, 0x03,
@@ -164,6 +166,8 @@ fn build_avrcp_ct_record() -> Vec<u8> {
         0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17, 0x35, 0x06,
         0x19, 0x00, 0x17, 0x09, 0x01, 0x04,
     ]);
+    // BrowseGroupList (0x0005): PublicBrowseRoot (0x1002)
+    attrs.extend_from_slice(&[0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02]);
     // BluetoothProfileDescriptorList: AVRCP (0x110E, v1.6=0x0106)
     attrs.extend_from_slice(&[
         0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x06,
@@ -183,6 +187,8 @@ fn build_avrcp_tg_record() -> Vec<u8> {
         0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17, 0x35, 0x06,
         0x19, 0x00, 0x17, 0x09, 0x01, 0x04,
     ]);
+    // BrowseGroupList (0x0005): PublicBrowseRoot (0x1002)
+    attrs.extend_from_slice(&[0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02]);
     // BluetoothProfileDescriptorList: AVRCP (0x110E, v1.6=0x0106)
     attrs.extend_from_slice(&[
         0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x06,
@@ -237,5 +243,21 @@ mod tests {
         assert!(rsp_h3
             .windows(6)
             .any(|w| w == [0x09, 0x03, 0x11, 0x09, 0x00, 0x02]));
+    }
+
+    #[test]
+    fn sdp_public_browse_root_returns_all_three_services() {
+        let search_pub = [0x02, 0x00, 0x05, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02];
+        let rsp = handle_sdp_request(&search_pub).expect("pub browse search");
+        assert_eq!(u16::from_be_bytes([rsp[5], rsp[6]]), 3);
+
+        let attr_pub = [
+            0x06, 0x00, 0x06, 0x00, 0x0B, 0x35, 0x03, 0x19, 0x10, 0x02, 0xFF, 0xFF, 0x35, 0x03,
+            0x09, 0x00, 0x00,
+        ];
+        let attr_rsp = handle_sdp_request(&attr_pub).expect("pub browse attr");
+        assert!(attr_rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x01]));
+        assert!(attr_rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x02]));
+        assert!(attr_rsp.windows(4).any(|w| w == [0x00, 0x01, 0x00, 0x03]));
     }
 }

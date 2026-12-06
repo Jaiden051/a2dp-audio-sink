@@ -11,6 +11,9 @@ pub const HCI_WRITE_SIMPLE_PAIRING_MODE: u16 = 0x0C56;
 pub const HCI_WRITE_DEFAULT_LINK_POLICY_SETTINGS: u16 = 0x080F;
 pub const HCI_READ_BUFFER_SIZE: u16 = 0x1005;
 pub const HCI_READ_BD_ADDR: u16 = 0x1009;
+pub const HCI_READ_LOCAL_VERSION_INFO: u16 = 0x1001;
+pub const RTL_DOWNLOAD_CMD: u16 = 0xFC20;
+pub const RTL_READ_ROM_VERSION: u16 = 0xFC6D;
 pub const HCI_CREATE_CONNECTION: u16 = 0x0405;
 pub const HCI_DISCONNECT: u16 = 0x0406;
 pub const HCI_ACCEPT_CONNECTION_REQ: u16 = 0x0409;
@@ -134,6 +137,49 @@ pub fn build_create_connection(bd_addr_le: [u8; 6]) -> Vec<u8> {
     p
 }
 
+/// Parse a Realtek `"Realtech"` EPATCH firmware blob for the given `rom_version` (`chip_id = rom_version + 1`),
+/// returning `(fw_version, patch_bytes)` with the trailing 4 bytes set to `fw_version.to_le_bytes()`.
+pub fn parse_rtl_epatch(fw: &[u8], rom_version: u8) -> Result<(u32, Vec<u8>), String> {
+    if fw.len() < 14 || &fw[0..8] != b"Realtech" {
+        return Err(String::from("Invalid Realtek EPATCH header"));
+    }
+    let fw_version = u32::from_le_bytes([fw[8], fw[9], fw[10], fw[11]]);
+    let num_patches = u16::from_le_bytes([fw[12], fw[13]]) as usize;
+    let table_end = 14usize
+        .checked_add(num_patches * 8)
+        .ok_or_else(|| String::from("Realtek EPATCH table overflow"))?;
+    if table_end > fw.len() {
+        return Err(String::from("Realtek EPATCH table truncated"));
+    }
+
+    let chip_id = (rom_version as u16).saturating_add(1);
+    for i in 0..num_patches {
+        let cid_off = 14 + i * 2;
+        let len_off = 14 + num_patches * 2 + i * 2;
+        let ptr_off = 14 + num_patches * 4 + i * 4;
+
+        let cid = u16::from_le_bytes([fw[cid_off], fw[cid_off + 1]]);
+        let plen = u16::from_le_bytes([fw[len_off], fw[len_off + 1]]) as usize;
+        let poff = u32::from_le_bytes([fw[ptr_off], fw[ptr_off + 1], fw[ptr_off + 2], fw[ptr_off + 3]])
+            as usize;
+
+        if cid == chip_id {
+            if plen < 4 || poff.saturating_add(plen) > fw.len() {
+                return Err(format!(
+                    "Realtek EPATCH entry for chip_id={chip_id} has invalid bounds (off={poff}, len={plen})"
+                ));
+            }
+            let mut patch = fw[poff..poff + plen].to_vec();
+            patch[plen - 4..plen].copy_from_slice(&fw_version.to_le_bytes());
+            return Ok((fw_version, patch));
+        }
+    }
+
+    Err(format!(
+        "No Realtek EPATCH entry matching chip_id={chip_id} (rom_version={rom_version})"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +222,32 @@ mod tests {
         assert_eq!(pin[6], 4);
         assert_eq!(&pin[7..11], b"0000");
         assert!(pin[11..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn parse_rtl_epatch_selects_chip_id_and_writes_fw_version_tail() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"Realtech");
+        let fw_ver: u32 = 0xD899_64CD;
+        blob.extend_from_slice(&fw_ver.to_le_bytes());
+        blob.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
+        // chip_ids: [1, 2]
+        blob.extend_from_slice(&1u16.to_le_bytes());
+        blob.extend_from_slice(&2u16.to_le_bytes());
+        // patch lengths: [6, 8]
+        blob.extend_from_slice(&6u16.to_le_bytes());
+        blob.extend_from_slice(&8u16.to_le_bytes());
+        // patch offsets: entry 0 at 30, entry 1 at 36
+        blob.extend_from_slice(&30u32.to_le_bytes());
+        blob.extend_from_slice(&36u32.to_le_bytes());
+        assert_eq!(blob.len(), 30);
+        blob.extend_from_slice(&[0x11, 0x22, 0, 0, 0, 0]);
+        blob.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04]);
+
+        let (ver, patch) = parse_rtl_epatch(&blob, 1).expect("chip_id=2 selected");
+        assert_eq!(ver, fw_ver);
+        assert_eq!(patch.len(), 8);
+        assert_eq!(&patch[0..4], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(&patch[4..8], &fw_ver.to_le_bytes());
     }
 }

@@ -105,9 +105,27 @@ fn worker_loop(
     rx: Receiver<WinUsbCommand>,
     media_tx: Sender<MediaCommand>,
 ) {
-    refresh_dongle_status(&state);
+    let initial_detected = refresh_dongle_status(&state);
     let rx = Arc::new(Mutex::new(rx));
-    let mut pending_cmd: Option<WinUsbCommand> = None;
+    let mut pending_cmd: Option<WinUsbCommand> = if initial_detected {
+        let g = state.lock().unwrap();
+        let dev_cfg = g
+            .config
+            .last_selected_device_id
+            .as_ref()
+            .and_then(|id| g.config.devices.get(id))
+            .or_else(|| g.config.devices.values().next());
+        let preferred_codec = dev_cfg
+            .map(|c| c.preferred_codec)
+            .unwrap_or(PreferredCodec::AutoBest);
+        let sync_volume = dev_cfg.map(|c| c.sync_volume).unwrap_or(true);
+        Some(WinUsbCommand::Listen {
+            preferred_codec,
+            sync_volume,
+        })
+    } else {
+        None
+    };
 
     loop {
         let cmd = match pending_cmd.take() {
@@ -273,6 +291,140 @@ fn send_hci_sync(
     res
 }
 
+fn fmt_hex_prefix(data: &[u8], max: usize) -> String {
+    let take = data.len().min(max);
+    let mut s: String = data[..take]
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if data.len() > take {
+        s.push_str("...");
+    }
+    s
+}
+
+fn find_rtl8761b_firmware() -> Option<PathBuf> {
+    let repo = PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository");
+    if let Ok(entries) = fs::read_dir(&repo) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("rtkfilter.inf") {
+                let candidate = entry
+                    .path()
+                    .join("rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    for p in [
+        r"C:\Windows\System32\drivers\rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll",
+        r"C:\Windows\System32\drivers\rtl8761b_fw.bin",
+    ] {
+        let candidate = PathBuf::from(p);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn ensure_rtl_firmware_loaded(
+    transport: &UsbBtTransport,
+    hci_q: &mut Queue<RequestBuffer>,
+    evt_buf_len: usize,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let ver_evt = send_hci_sync(
+        transport,
+        hci_q,
+        evt_buf_len,
+        hci::HCI_READ_LOCAL_VERSION_INFO,
+        &[],
+        1500,
+    )?;
+    if ver_evt.len() < 14 {
+        return Ok(());
+    }
+    let manufacturer = u16::from_le_bytes([ver_evt[10], ver_evt[11]]);
+    let lmp_subver = u16::from_le_bytes([ver_evt[12], ver_evt[13]]);
+    log(&format!(
+        "LocalVersion: mfr=0x{manufacturer:04X} lmp_subver=0x{lmp_subver:04X}"
+    ));
+
+    if manufacturer != 0x005D || lmp_subver != 0x8761 {
+        return Ok(());
+    }
+
+    let rom_evt = send_hci_sync(
+        transport,
+        hci_q,
+        evt_buf_len,
+        hci::RTL_READ_ROM_VERSION,
+        &[],
+        1500,
+    )?;
+    let rom_ver = rom_evt.get(6).copied().unwrap_or(0);
+    let fw_path = find_rtl8761b_firmware().ok_or_else(|| {
+        String::from(
+            "RTL8761B unpatched ROM detected, but Realtek firmware (rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dll) was not found in DriverStore or System32\\drivers",
+        )
+    })?;
+    let fw_bytes = fs::read(&fw_path)
+        .map_err(|e| format!("Failed reading Realtek firmware {}: {e}", fw_path.display()))?;
+    let (fw_ver, patch) = hci::parse_rtl_epatch(&fw_bytes, rom_ver)?;
+
+    const RTL_FRAG_LEN: usize = 252;
+    let total_chunks = (patch.len() + RTL_FRAG_LEN - 1) / RTL_FRAG_LEN;
+    let mut seq: u8 = 0;
+    for (i, chunk) in patch.chunks(RTL_FRAG_LEN).enumerate() {
+        seq = seq.wrapping_add(1);
+        if seq >= 0x80 {
+            seq = 1;
+        }
+        let idx_byte = if i + 1 == total_chunks {
+            0x80 | seq
+        } else {
+            seq
+        };
+        let mut payload = Vec::with_capacity(1 + chunk.len());
+        payload.push(idx_byte);
+        payload.extend_from_slice(chunk);
+        send_hci_sync(
+            transport,
+            hci_q,
+            evt_buf_len,
+            hci::RTL_DOWNLOAD_CMD,
+            &payload,
+            2000,
+        )?;
+    }
+    log(&format!(
+        "RTL8761B firmware downloaded ({total_chunks} chunks, fw_ver=0x{fw_ver:08X})"
+    ));
+
+    send_hci_sync(transport, hci_q, evt_buf_len, hci::HCI_RESET, &[], 2000)?;
+    let post_ver = send_hci_sync(
+        transport,
+        hci_q,
+        evt_buf_len,
+        hci::HCI_READ_LOCAL_VERSION_INFO,
+        &[],
+        1500,
+    )?;
+    if post_ver.len() >= 14 {
+        let new_mfr = u16::from_le_bytes([post_ver[10], post_ver[11]]);
+        let new_subver = u16::from_le_bytes([post_ver[12], post_ver[13]]);
+        log(&format!(
+            "LocalVersion post-patch: mfr=0x{new_mfr:04X} lmp_subver=0x{new_subver:04X}"
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn init_controller_discoverable(
     transport: &UsbBtTransport,
     hci_q: &mut Queue<RequestBuffer>,
@@ -283,6 +435,8 @@ pub fn init_controller_discoverable(
 
     log("HCI_RESET...");
     send_hci_sync(transport, hci_q, evt_buf_len, hci::HCI_RESET, &[], 2000)?;
+
+    ensure_rtl_firmware_loaded(transport, hci_q, evt_buf_len, log)?;
 
     log("HCI_READ_BD_ADDR...");
     let bd_evt = send_hci_sync(
@@ -407,6 +561,16 @@ pub fn probe_winusb_controller() -> Result<String, String> {
     let res = init_controller_discoverable(&transport, &mut hci_q, evt_buf_len, &mut |line| {
         steps.push(line.to_string());
     });
+    if res.is_ok() {
+        let _ = send_hci_sync(
+            &transport,
+            &mut hci_q,
+            evt_buf_len,
+            hci::HCI_WRITE_SCAN_ENABLE,
+            &[0x00],
+            1500,
+        );
+    }
     hci_q.cancel_all();
 
     match res {
@@ -679,6 +843,7 @@ fn run_winusb_session(
                 }
             });
 
+        logger.line("Entered main WinUSB event loop");
         'session: loop {
             let ev = block_on(or(
                 cmd_q.next(),
@@ -969,7 +1134,14 @@ fn run_winusb_session(
                                 &evt[2..8],
                             );
                         }
-                        _ => {}
+                        0x13 => {} // Ignore noisy Number of Completed Packets
+                        _ => {
+                            logger.line(&format!(
+                                "HCI evt 0x{code:02X} len={} [{}]",
+                                evt.len(),
+                                fmt_hex_prefix(&evt, 16)
+                            ));
+                        }
                     }
                 }
                 SessionEvent::AclIn(raw_acl) => {
@@ -981,7 +1153,13 @@ fn run_winusb_session(
                     }
 
                     if cid == CID_SIGNALING {
-                        for rsp in l2cap.handle_signaling(&payload) {
+                        let rsps = l2cap.handle_signaling(&payload);
+                        logger.line(&format!(
+                            "L2CAP sig in [{}] -> {} rsp",
+                            fmt_hex_prefix(&payload, 12),
+                            rsps.len()
+                        ));
+                        for rsp in rsps {
                             let _ = transport.send_acl_data(h, &rsp);
                         }
                         if !avctp_initialized && l2cap.is_channel_ready(ChannelKind::Avctp) {
@@ -1006,10 +1184,21 @@ fn run_winusb_session(
                         match ch.kind {
                             ChannelKind::Sdp => {
                                 if let Some(rsp) = sdp::handle_sdp_request(&payload) {
+                                    logger.line(&format!(
+                                        "SDP req pdu=0x{:02X} len={} -> rsp len={}",
+                                        payload.first().copied().unwrap_or(0),
+                                        payload.len(),
+                                        rsp.len()
+                                    ));
                                     let _ = transport.send_acl_data(
                                         h,
                                         &L2capMux::wrap_pdu(ch.remote_cid, &rsp),
                                     );
+                                } else {
+                                    logger.line(&format!(
+                                        "SDP unhandled req [{}]",
+                                        fmt_hex_prefix(&payload, 16)
+                                    ));
                                 }
                             }
                             ChannelKind::AvdtpSignal => {
@@ -1092,6 +1281,13 @@ fn run_winusb_session(
                             }
                             ChannelKind::Avctp => {
                                 let step = avrcp.handle_avctp_pdu(&payload);
+                                logger.line(&format!(
+                                    "AVRCP in [{}] -> out={} meta={} vol={:?}",
+                                    fmt_hex_prefix(&payload, 14),
+                                    step.outbound.len(),
+                                    step.metadata_updated,
+                                    step.set_local_volume
+                                ));
                                 for out_pdu in &step.outbound {
                                     send_to_avctp(&transport, &l2cap, h, out_pdu);
                                 }
