@@ -242,6 +242,7 @@ pub enum WinUsbCommand {
     },
     RescanDongle,
     RestartAudio,
+    SetPreferredCodec(PreferredCodec),
     SetVolumeSync(bool),
     DisconnectAll,
     SendAvrcpPassThrough(u8),

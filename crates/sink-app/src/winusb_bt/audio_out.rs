@@ -11,8 +11,11 @@ const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-0000-0010-8000-00aa00389b71
 const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
+// Normalize decoded phone A2DP loudness (-9 dB) to match typical Windows apps
+const A2DP_OUTPUT_GAIN: f32 = 0.35;
 
 pub struct WasapiPlayer {
+    endpoint_id: String,
     audio_client: IAudioClient,
     render_client: IAudioRenderClient,
     mix_rate: u32,
@@ -23,6 +26,19 @@ pub struct WasapiPlayer {
 }
 
 impl WasapiPlayer {
+    pub fn default_endpoint_id() -> Option<String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            let id_pwstr = device.GetId().ok()?;
+            let id = id_pwstr.to_string().ok();
+            CoTaskMemFree(Some(id_pwstr.0 as *const _));
+            id
+        }
+    }
+
     pub fn open_default() -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -32,6 +48,13 @@ impl WasapiPlayer {
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
+            let endpoint_id = if let Ok(id_pwstr) = device.GetId() {
+                let s = id_pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id_pwstr.0 as *const _));
+                s
+            } else {
+                String::new()
+            };
             let audio_client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| format!("IAudioClient activate failed: {e}"))?;
@@ -89,6 +112,7 @@ impl WasapiPlayer {
                 .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
 
             Ok(Self {
+                endpoint_id,
                 audio_client,
                 render_client,
                 mix_rate,
@@ -98,6 +122,10 @@ impl WasapiPlayer {
                 buffer_frames,
             })
         }
+    }
+
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
     }
 
     pub fn format_summary(&self) -> String {
@@ -110,21 +138,25 @@ impl WasapiPlayer {
         )
     }
 
-    pub fn write_interleaved_stereo(&self, pcm_lr: &[f32], src_rate: u32) {
+    /// Returns `false` if the audio device was invalidated (e.g. Windows output switched)
+    /// so the caller can seamlessly reopen `open_default()`.
+    pub fn write_interleaved_stereo(&self, pcm_lr: &[f32], src_rate: u32) -> bool {
         if pcm_lr.is_empty() || src_rate == 0 {
-            return;
+            return true;
         }
         let resampled = resample_stereo(pcm_lr, src_rate, self.mix_rate);
         let frames_in = resampled.len() / 2;
         if frames_in == 0 {
-            return;
+            return true;
         }
 
         let mut offset = 0usize;
         let mut wait_retries = 0u32;
         while offset < frames_in {
             unsafe {
-                let padding = self.audio_client.GetCurrentPadding().unwrap_or(0);
+                let Ok(padding) = self.audio_client.GetCurrentPadding() else {
+                    return false;
+                };
                 let avail = self.buffer_frames.saturating_sub(padding) as usize;
                 if avail == 0 {
                     wait_retries += 1;
@@ -137,49 +169,55 @@ impl WasapiPlayer {
                 }
                 wait_retries = 0;
                 let to_write = avail.min(frames_in - offset);
-                if let Ok(buf_ptr) = self.render_client.GetBuffer(to_write as u32) {
-                    let chs = self.mix_channels as usize;
-                    if self.is_float && self.bits_per_sample == 32 {
-                        let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut f32, to_write * chs);
-                        for i in 0..to_write {
-                            let l = resampled[(offset + i) * 2];
-                            let r = resampled[(offset + i) * 2 + 1];
-                            let base = i * chs;
-                            if chs == 1 {
-                                dst[base] = (l + r) * 0.5;
-                            } else {
-                                dst[base] = l;
-                                dst[base + 1] = r;
-                                for c in 2..chs {
-                                    dst[base + c] = 0.0;
-                                }
-                            }
-                        }
-                    } else {
-                        let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut i16, to_write * chs);
-                        for i in 0..to_write {
-                            let l = (resampled[(offset + i) * 2].clamp(-1.0, 1.0) * 32767.0) as i16;
-                            let r =
-                                (resampled[(offset + i) * 2 + 1].clamp(-1.0, 1.0) * 32767.0) as i16;
-                            let base = i * chs;
-                            if chs == 1 {
-                                dst[base] = ((l as i32 + r as i32) / 2) as i16;
-                            } else {
-                                dst[base] = l;
-                                dst[base + 1] = r;
-                                for c in 2..chs {
-                                    dst[base + c] = 0;
-                                }
+                let Ok(buf_ptr) = self.render_client.GetBuffer(to_write as u32) else {
+                    return false;
+                };
+                let chs = self.mix_channels as usize;
+                if self.is_float && self.bits_per_sample == 32 {
+                    let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut f32, to_write * chs);
+                    for i in 0..to_write {
+                        let l = (resampled[(offset + i) * 2] * A2DP_OUTPUT_GAIN).clamp(-1.0, 1.0);
+                        let r =
+                            (resampled[(offset + i) * 2 + 1] * A2DP_OUTPUT_GAIN).clamp(-1.0, 1.0);
+                        let base = i * chs;
+                        if chs == 1 {
+                            dst[base] = (l + r) * 0.5;
+                        } else {
+                            dst[base] = l;
+                            dst[base + 1] = r;
+                            for c in 2..chs {
+                                dst[base + c] = 0.0;
                             }
                         }
                     }
-                    let _ = self.render_client.ReleaseBuffer(to_write as u32, 0);
                 } else {
-                    break;
+                    let dst = std::slice::from_raw_parts_mut(buf_ptr as *mut i16, to_write * chs);
+                    for i in 0..to_write {
+                        let l = ((resampled[(offset + i) * 2] * A2DP_OUTPUT_GAIN)
+                            .clamp(-1.0, 1.0)
+                            * 32767.0) as i16;
+                        let r = ((resampled[(offset + i) * 2 + 1] * A2DP_OUTPUT_GAIN)
+                            .clamp(-1.0, 1.0)
+                            * 32767.0) as i16;
+                        let base = i * chs;
+                        if chs == 1 {
+                            dst[base] = ((l as i32 + r as i32) / 2) as i16;
+                        } else {
+                            dst[base] = l;
+                            dst[base + 1] = r;
+                            for c in 2..chs {
+                                dst[base + c] = 0;
+                            }
+                        }
+                    }
+                }
+                if self.render_client.ReleaseBuffer(to_write as u32, 0).is_err() {
+                    return false;
                 }
                 offset += to_write;
             }
         }
+        true
     }
 }
 

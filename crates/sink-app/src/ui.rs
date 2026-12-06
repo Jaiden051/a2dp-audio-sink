@@ -16,24 +16,26 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
     InvalidateRect, LineTo, MoveToEx, Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBRUSH, HFONT, HPEN,
     PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW,
-    ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, IDC_ARROW,
-    IMAGE_ICON, LBN_SELCHANGE, LBS_NOTIFY, LR_DEFAULTSIZE, LR_SHARED, MSG, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT,
-    WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowTextW, LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON,
+    IDC_ARROW, IMAGE_ICON, LBN_SELCHANGE, LBS_NOTIFY, LR_DEFAULTSIZE, LR_SHARED, MSG, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 const ID_DEV_LIST: i32 = 101;
@@ -64,14 +66,25 @@ const ID_BTN_WINUSB_LISTEN: i32 = 124;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
+const CB_GETDROPPEDSTATE: u32 = 0x0157;
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 
+const DARK_BG_COLOR: COLORREF = COLORREF(0x00121212);
+const DARK_PANEL_COLOR: COLORREF = COLORREF(0x001C1C1C);
+const DARK_INPUT_COLOR: COLORREF = COLORREF(0x00181818);
+const DARK_TEXT_COLOR: COLORREF = COLORREF(0x00F0F0F0);
+const DARK_BORDER_COLOR: COLORREF = COLORREF(0x00333333);
+const DARK_ACCENT_COLOR: COLORREF = COLORREF(0x00555555);
+
 struct UiMutState {
     tray_device_ids: Vec<String>,
     list_device_ids: Vec<String>,
+    last_list_lines: Vec<String>,
+    last_sel_idx: isize,
+    last_art_sig: Option<(u32, u32, usize)>,
     selected_device_id: Option<String>,
 }
 
@@ -82,10 +95,11 @@ struct UiContext {
     hfp_tx: Sender<HfpCommand>,
     winusb_tx: Sender<WinUsbCommand>,
     mut_state: RefCell<UiMutState>,
-    white_brush: HBRUSH,
+    bg_brush: HBRUSH,
     panel_brush: HBRUSH,
+    input_brush: HBRUSH,
     border_pen: HPEN,
-    black_pen: HPEN,
+    accent_pen: HPEN,
     font_regular: HFONT,
     font_bold: HFONT,
     ctrl_list: HWND,
@@ -113,10 +127,11 @@ struct UiContext {
 impl Drop for UiContext {
     fn drop(&mut self) {
         unsafe {
-            let _ = DeleteObject(self.white_brush);
+            let _ = DeleteObject(self.bg_brush);
             let _ = DeleteObject(self.panel_brush);
+            let _ = DeleteObject(self.input_brush);
             let _ = DeleteObject(self.border_pen);
-            let _ = DeleteObject(self.black_pen);
+            let _ = DeleteObject(self.accent_pen);
             let _ = DeleteObject(self.font_regular);
             let _ = DeleteObject(self.font_bold);
         }
@@ -139,9 +154,31 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn set_ctrl_text(hwnd: HWND, text: &str) {
-    let w = wide(text);
+    let mut cur = [0u16; 512];
     unsafe {
+        let len = GetWindowTextW(hwnd, &mut cur) as usize;
+        let existing = String::from_utf16_lossy(&cur[..len]);
+        if existing == text {
+            return;
+        }
+        let w = wide(text);
         let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn apply_control_theme(hwnd: HWND, sub_app: &str, sub_id: Option<&str>) {
+    type SetWindowThemeFn = unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> i32;
+    unsafe {
+        let dll = wide("uxtheme.dll");
+        if let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) {
+            if let Some(proc_addr) = GetProcAddress(hmod, windows::core::s!("SetWindowTheme")) {
+                let func: SetWindowThemeFn = std::mem::transmute(proc_addr);
+                let app_w = wide(sub_app);
+                let id_w = sub_id.map(wide);
+                let id_ptr = id_w.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null());
+                let _ = func(hwnd, PCWSTR(app_w.as_ptr()), id_ptr);
+            }
+        }
     }
 }
 
@@ -210,16 +247,17 @@ pub fn run_ui_loop(
             hInstance: HINSTANCE(hmod.0),
             hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: CreateSolidBrush(COLORREF(0x00FFFFFF)),
+            hbrBackground: CreateSolidBrush(DARK_BG_COLOR),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         RegisterClassW(&wc);
 
-        let white_brush = CreateSolidBrush(COLORREF(0x00FFFFFF));
-        let panel_brush = CreateSolidBrush(COLORREF(0x00F5F5F5));
-        let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00D0D0D0));
-        let black_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00000000));
+        let bg_brush = CreateSolidBrush(DARK_BG_COLOR);
+        let panel_brush = CreateSolidBrush(DARK_PANEL_COLOR);
+        let input_brush = CreateSolidBrush(DARK_INPUT_COLOR);
+        let border_pen = CreatePen(PS_SOLID, 1, DARK_BORDER_COLOR);
+        let accent_pen = CreatePen(PS_SOLID, 1, DARK_ACCENT_COLOR);
 
         let face = wide("Segoe UI");
         let font_regular = CreateFontW(15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, PCWSTR(face.as_ptr()));
@@ -241,6 +279,14 @@ pub fn run_ui_loop(
             None,
         )
         .expect("CreateWindowExW failed");
+
+        let dark_mode: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
 
         crate::events::set_ui_hwnd(hwnd.0 as isize);
         {
@@ -302,6 +348,12 @@ pub fn run_ui_loop(
             ID_BTN_RESTART_AUDIO,
             font_regular,
         );
+        apply_control_theme(ctrl_list, "DarkMode_Explorer", None);
+        apply_control_theme(ctrl_btn_connect, "DarkMode_Explorer", None);
+        apply_control_theme(ctrl_btn_disconnect, "DarkMode_Explorer", None);
+        if let Ok(btn_restart) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, ID_BTN_RESTART_AUDIO) {
+            apply_control_theme(btn_restart, "DarkMode_Explorer", None);
+        }
 
         // Right column: Device configuration
         let _ = make_child(hwnd, "STATIC", "Selected Device Settings", 0, 0, 268, 12, 260, 20, 0, font_bold);
@@ -325,6 +377,7 @@ pub fn run_ui_loop(
             let bw = wide(b.label());
             let _ = SendMessageW(ctrl_combo_backend, CB_ADDSTRING, WPARAM(0), LPARAM(bw.as_ptr() as isize));
         }
+        apply_control_theme(ctrl_combo_backend, "DarkMode_CFD", None);
 
         let _ = make_child(hwnd, "STATIC", "Codec:", 0, 0, 268, 88, 65, 20, 0, font_regular);
         let ctrl_combo_codec = make_child(
@@ -344,6 +397,7 @@ pub fn run_ui_loop(
             let cw = wide(c.label());
             let _ = SendMessageW(ctrl_combo_codec, CB_ADDSTRING, WPARAM(0), LPARAM(cw.as_ptr() as isize));
         }
+        apply_control_theme(ctrl_combo_codec, "DarkMode_CFD", None);
 
         let ctrl_chk_incoming = make_child(
             hwnd,
@@ -397,6 +451,10 @@ pub fn run_ui_loop(
             ID_CHK_SYNC_VOL,
             font_regular,
         );
+        apply_control_theme(ctrl_chk_incoming, "", Some(""));
+        apply_control_theme(ctrl_chk_autoconn, "", Some(""));
+        apply_control_theme(ctrl_chk_hfp, "", Some(""));
+        apply_control_theme(ctrl_chk_sync_vol, "", Some(""));
         let ctrl_lbl_hfp_status = make_child(hwnd, "STATIC", "HFP: Off", 0, 0, 268, 216, 264, 30, ID_LBL_HFP_STATUS, font_regular);
 
         // Now Playing section (x=16..532, y=256..398)
@@ -406,9 +464,12 @@ pub fn run_ui_loop(
         let ctrl_lbl_artist = make_child(hwnd, "STATIC", "Connect your phone to relay track info", 0, 0, 122, 308, 400, 18, ID_LBL_ARTIST, font_regular);
         let ctrl_lbl_media_src = make_child(hwnd, "STATIC", "Offline Metadata", 0, 0, 122, 328, 400, 18, ID_LBL_MEDIA_SRC, font_regular);
 
-        let _ = make_child(hwnd, "BUTTON", "|< Prev", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 122, 354, 85, 26, ID_BTN_PREV, font_regular);
+        let ctrl_btn_prev = make_child(hwnd, "BUTTON", "|< Prev", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 122, 354, 85, 26, ID_BTN_PREV, font_regular);
         let ctrl_btn_playpause = make_child(hwnd, "BUTTON", "Play / Pause", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 213, 354, 105, 26, ID_BTN_PLAYPAUSE, font_bold);
-        let _ = make_child(hwnd, "BUTTON", "Next >|", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 324, 354, 85, 26, ID_BTN_NEXT, font_regular);
+        let ctrl_btn_next = make_child(hwnd, "BUTTON", "Next >|", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 324, 354, 85, 26, ID_BTN_NEXT, font_regular);
+        apply_control_theme(ctrl_btn_prev, "DarkMode_Explorer", None);
+        apply_control_theme(ctrl_btn_playpause, "DarkMode_Explorer", None);
+        apply_control_theme(ctrl_btn_next, "DarkMode_Explorer", None);
 
         // System / Bottom bar
         let _ = make_child(hwnd, "STATIC", "System && Codec Hardware", 0, 0, 16, 414, 250, 20, 0, font_bold);
@@ -425,7 +486,7 @@ pub fn run_ui_loop(
             ID_CHK_AUTOSTART,
             font_regular,
         );
-        let _ = make_child(
+        let ctrl_btn_rescan = make_child(
             hwnd,
             "BUTTON",
             "Rescan",
@@ -438,7 +499,7 @@ pub fn run_ui_loop(
             ID_BTN_RESCAN_DONGLE,
             font_regular,
         );
-        let _ = make_child(
+        let ctrl_btn_listen = make_child(
             hwnd,
             "BUTTON",
             "Pair / Listen",
@@ -453,7 +514,11 @@ pub fn run_ui_loop(
         );
         let ctrl_lbl_dongle = make_child(hwnd, "STATIC", "Dongle: scanning...", 0, 0, 16, 468, 516, 20, ID_LBL_DONGLE, font_regular);
         let ctrl_lbl_banner = make_child(hwnd, "STATIC", "Status: Ready", 0, 0, 16, 492, 395, 42, ID_LBL_BANNER, font_regular);
-        let _ = make_child(hwnd, "BUTTON", "Hide to Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 422, 498, 110, 28, ID_BTN_HIDE, font_regular);
+        let ctrl_btn_hide = make_child(hwnd, "BUTTON", "Hide to Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0, 422, 498, 110, 28, ID_BTN_HIDE, font_regular);
+        apply_control_theme(ctrl_chk_autostart, "", Some(""));
+        apply_control_theme(ctrl_btn_rescan, "DarkMode_Explorer", None);
+        apply_control_theme(ctrl_btn_listen, "DarkMode_Explorer", None);
+        apply_control_theme(ctrl_btn_hide, "DarkMode_Explorer", None);
 
         let selected_device_id = state.lock().unwrap().config.last_selected_device_id.clone();
         UI_CTX.with(|c| {
@@ -466,12 +531,16 @@ pub fn run_ui_loop(
                 mut_state: RefCell::new(UiMutState {
                     tray_device_ids: Vec::new(),
                     list_device_ids: Vec::new(),
+                    last_list_lines: Vec::new(),
+                    last_sel_idx: -2,
+                    last_art_sig: None,
                     selected_device_id,
                 }),
-                white_brush,
+                bg_brush,
                 panel_brush,
+                input_brush,
                 border_pen,
-                black_pen,
+                accent_pen,
                 font_regular,
                 font_bold,
                 ctrl_list,
@@ -530,7 +599,12 @@ fn refresh_ui(hwnd: HWND) {
         )
     };
 
-    let (selected_id, list_ids, list_lines, sel_idx) = {
+    let art_sig = now_playing
+        .art_bgra
+        .as_ref()
+        .map(|(w, h, px)| (*w, *h, px.len()));
+
+    let (selected_id, list_lines, sel_idx, list_changed, art_changed) = {
         let mut ms = ctx.mut_state.borrow_mut();
         ms.list_device_ids.clear();
         if ms.selected_device_id.is_none() && !devices.is_empty() {
@@ -557,19 +631,47 @@ fn refresh_ui(hwnd: HWND) {
                 sel = i as isize;
             }
         }
-        (ms.selected_device_id.clone(), ms.list_device_ids.clone(), lines, sel)
+        let lc = lines != ms.last_list_lines || sel != ms.last_sel_idx;
+        if lc {
+            ms.last_list_lines = lines.clone();
+            ms.last_sel_idx = sel;
+        }
+        let ac = art_sig != ms.last_art_sig;
+        if ac {
+            ms.last_art_sig = art_sig;
+        }
+        (ms.selected_device_id.clone(), lines, sel, lc, ac)
     };
-    let _ = list_ids;
 
     unsafe {
-        let _ = SendMessageW(ctx.ctrl_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        for line in &list_lines {
-            let lw = wide(line);
-            let _ = SendMessageW(ctx.ctrl_list, LB_ADDSTRING, WPARAM(0), LPARAM(lw.as_ptr() as isize));
+        if list_changed {
+            let _ = SendMessageW(ctx.ctrl_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for line in &list_lines {
+                let lw = wide(line);
+                let _ = SendMessageW(ctx.ctrl_list, LB_ADDSTRING, WPARAM(0), LPARAM(lw.as_ptr() as isize));
+            }
+            if sel_idx >= 0 {
+                let _ = SendMessageW(ctx.ctrl_list, LB_SETCURSEL, WPARAM(sel_idx as usize), LPARAM(0));
+            }
         }
-        if sel_idx >= 0 {
-            let _ = SendMessageW(ctx.ctrl_list, LB_SETCURSEL, WPARAM(sel_idx as usize), LPARAM(0));
-        }
+
+        let set_combo_if_changed = |combo: HWND, target_idx: usize| {
+            let dropped = SendMessageW(combo, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 != 0;
+            if !dropped {
+                let cur = SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                if cur != target_idx as isize {
+                    let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(target_idx), LPARAM(0));
+                }
+            }
+        };
+
+        let set_check_if_changed = |chk: HWND, checked: bool| {
+            let want = if checked { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as isize;
+            let cur = SendMessageW(chk, BM_GETCHECK, WPARAM(0), LPARAM(0)).0;
+            if cur != want {
+                let _ = SendMessageW(chk, BM_SETCHECK, WPARAM(want as usize), LPARAM(0));
+            }
+        };
 
         // Selected device panel
         if let Some(sel_id) = selected_id.as_ref() {
@@ -579,38 +681,18 @@ fn refresh_ui(hwnd: HWND) {
                 BackendKind::WindowsNative => 0usize,
                 BackendKind::WinUsbDongle => 1usize,
             };
-            let _ = SendMessageW(ctx.ctrl_combo_backend, CB_SETCURSEL, WPARAM(backend_idx), LPARAM(0));
+            set_combo_if_changed(ctx.ctrl_combo_backend, backend_idx);
 
             let codec_idx = PreferredCodec::ALL
                 .iter()
                 .position(|c| *c == cfg.preferred_codec)
                 .unwrap_or(0);
-            let _ = SendMessageW(ctx.ctrl_combo_codec, CB_SETCURSEL, WPARAM(codec_idx), LPARAM(0));
+            set_combo_if_changed(ctx.ctrl_combo_codec, codec_idx);
 
-            let _ = SendMessageW(
-                ctx.ctrl_chk_incoming,
-                BM_SETCHECK,
-                WPARAM(if cfg.allow_incoming { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                LPARAM(0),
-            );
-            let _ = SendMessageW(
-                ctx.ctrl_chk_autoconn,
-                BM_SETCHECK,
-                WPARAM(if cfg.auto_connect { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                LPARAM(0),
-            );
-            let _ = SendMessageW(
-                ctx.ctrl_chk_hfp,
-                BM_SETCHECK,
-                WPARAM(if cfg.mic_passthrough_hfp { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                LPARAM(0),
-            );
-            let _ = SendMessageW(
-                ctx.ctrl_chk_sync_vol,
-                BM_SETCHECK,
-                WPARAM(if cfg.sync_volume { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-                LPARAM(0),
-            );
+            set_check_if_changed(ctx.ctrl_chk_incoming, cfg.allow_incoming);
+            set_check_if_changed(ctx.ctrl_chk_autoconn, cfg.auto_connect);
+            set_check_if_changed(ctx.ctrl_chk_hfp, cfg.mic_passthrough_hfp);
+            set_check_if_changed(ctx.ctrl_chk_sync_vol, cfg.sync_volume);
 
             if let Some(d) = dev {
                 let codec_note = if cfg.backend == BackendKind::WindowsNative && !d.connected_via_winusb {
@@ -697,16 +779,19 @@ fn refresh_ui(hwnd: HWND) {
             set_ctrl_text(ctx.ctrl_btn_playpause, "Play / Pause");
         }
 
-        let _ = SendMessageW(
-            ctx.ctrl_chk_autostart,
-            BM_SETCHECK,
-            WPARAM(if boot_enabled { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize),
-            LPARAM(0),
-        );
+        set_check_if_changed(ctx.ctrl_chk_autostart, boot_enabled);
         set_ctrl_text(ctx.ctrl_lbl_dongle, &dongle.description);
         set_ctrl_text(ctx.ctrl_lbl_banner, &format!("Status: {banner}"));
 
-        let _ = InvalidateRect(hwnd, None, true);
+        if art_changed {
+            let art_rc = RECT {
+                left: 26,
+                top: 290,
+                right: 102,
+                bottom: 366,
+            };
+            let _ = InvalidateRect(hwnd, Some(&art_rc), true);
+        }
     }
 }
 
@@ -756,12 +841,32 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLORDLG => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORDLG => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, COLORREF(0x00000000));
-            SetBkColor(hdc, COLORREF(0x00FFFFFF));
+            let child = HWND(lparam.0 as *mut _);
+            let (bk_col, brush) = if let Some(ctx) = get_ui_ctx() {
+                if child == ctx.ctrl_lbl_track
+                    || child == ctx.ctrl_lbl_artist
+                    || child == ctx.ctrl_lbl_media_src
+                {
+                    (DARK_PANEL_COLOR, ctx.panel_brush)
+                } else {
+                    (DARK_BG_COLOR, ctx.bg_brush)
+                }
+            } else {
+                (DARK_BG_COLOR, HBRUSH::default())
+            };
+            SetTextColor(hdc, DARK_TEXT_COLOR);
+            SetBkColor(hdc, bk_col);
             SetBkMode(hdc, TRANSPARENT);
-            let brush = get_ui_ctx().map(|x| x.white_brush).unwrap_or_default();
+            LRESULT(brush.0 as isize)
+        }
+        WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetTextColor(hdc, DARK_TEXT_COLOR);
+            SetBkColor(hdc, DARK_INPUT_COLOR);
+            SetBkMode(hdc, TRANSPARENT);
+            let brush = get_ui_ctx().map(|x| x.input_brush).unwrap_or_default();
             LRESULT(brush.0 as isize)
         }
         WM_PAINT => {
@@ -771,17 +876,17 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
 
             if let Some(ctx) = get_ui_ctx() {
-                let _ = FillRect(hdc, &rc, ctx.white_brush);
+                let _ = FillRect(hdc, &rc, ctx.bg_brush);
 
-                // Clean 1px monochrome dividers (no gradients)
+                // Clean 1px monochrome dark dividers (no gradients)
                 let old_pen = SelectObject(hdc, ctx.border_pen);
                 let old_brush = SelectObject(hdc, ctx.panel_brush);
 
                 // Now Playing flat container
                 let _ = Rectangle(hdc, 16, 278, 532, 398);
                 // Album art frame (76x76 at x=26, y=290)
-                let _ = SelectObject(hdc, ctx.black_pen);
-                let _ = SelectObject(hdc, ctx.white_brush);
+                let _ = SelectObject(hdc, ctx.accent_pen);
+                let _ = SelectObject(hdc, ctx.bg_brush);
                 let _ = Rectangle(hdc, 26, 290, 102, 366);
 
                 let art = ctx.state.lock().unwrap().now_playing.art_bgra.clone();
@@ -815,17 +920,17 @@ unsafe extern "system" fn wnd_proc(
                     );
                 } else {
                     // Draw crisp monochrome music note placeholder inside the album box
-                    let black_brush = CreateSolidBrush(COLORREF(0x00000000));
-                    let note_pen = CreatePen(PS_SOLID, 3, COLORREF(0x00000000));
+                    let note_brush = CreateSolidBrush(DARK_TEXT_COLOR);
+                    let note_pen = CreatePen(PS_SOLID, 3, DARK_TEXT_COLOR);
                     let _ = SelectObject(hdc, note_pen);
-                    let _ = SelectObject(hdc, black_brush);
+                    let _ = SelectObject(hdc, note_brush);
                     let _ = MoveToEx(hdc, 54, 342, None);
                     let _ = LineTo(hdc, 54, 310);
                     let _ = LineTo(hdc, 78, 305);
                     let _ = LineTo(hdc, 78, 337);
                     let _ = Ellipse(hdc, 42, 336, 57, 348);
                     let _ = Ellipse(hdc, 66, 331, 81, 343);
-                    let _ = DeleteObject(black_brush);
+                    let _ = DeleteObject(note_brush);
                     let _ = DeleteObject(note_pen);
                 }
 
@@ -843,11 +948,13 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as usize;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let mut should_refresh = false;
 
             if let Some(ctx) = get_ui_ctx() {
                 let tray_device_ids = ctx.mut_state.borrow().tray_device_ids.clone();
                 match id {
                     x if x == ID_DEV_LIST as usize && code == LBN_SELCHANGE => {
+                        should_refresh = true;
                         let sel = SendMessageW(ctx.ctrl_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as isize;
                         let picked = {
                             let ms = ctx.mut_state.borrow();
@@ -865,6 +972,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     x if x == ID_BTN_CONNECT as usize => {
+                        should_refresh = true;
                         let selected = ctx.mut_state.borrow().selected_device_id.clone();
                         if let Some(sel_id) = selected {
                             let (mut cfg, auto_switch_winusb) = {
@@ -900,11 +1008,13 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     x if x == ID_BTN_QUICK_DISCONNECT as usize || x == CMD_QUICK_DISCONNECT => {
+                        should_refresh = true;
                         let _ = ctx.native_tx.send(NativeCommand::QuickDisconnectAll);
                         let _ = ctx.winusb_tx.send(WinUsbCommand::DisconnectAll);
                         let _ = ctx.hfp_tx.send(HfpCommand::DisconnectAll);
                     }
                     x if x == ID_BTN_RESTART_AUDIO as usize || x == CMD_RESTART_AUDIO => {
+                        should_refresh = true;
                         let selected = ctx.mut_state.borrow().selected_device_id.clone();
                         let (use_winusb, target_id) = {
                             let g = ctx.state.lock().unwrap();
@@ -931,6 +1041,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     x if x == ID_COMBO_BACKEND as usize && code == CBN_SELCHANGE => {
+                        should_refresh = true;
                         let idx = SendMessageW(ctx.ctrl_combo_backend, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                         let backend = if idx == 1 {
                             BackendKind::WinUsbDongle
@@ -941,22 +1052,27 @@ unsafe extern "system" fn wnd_proc(
                         let _ = ctx.native_tx.send(NativeCommand::RefreshPolicies);
                     }
                     x if x == ID_COMBO_CODEC as usize && code == CBN_SELCHANGE => {
+                        should_refresh = true;
                         let idx = SendMessageW(ctx.ctrl_combo_codec, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
                         if let Some(&codec) = PreferredCodec::ALL.get(idx) {
                             let _ = save_selected_device_change(&ctx, |d| d.preferred_codec = codec);
+                            let _ = ctx.winusb_tx.send(WinUsbCommand::SetPreferredCodec(codec));
                         }
                     }
                     x if x == ID_CHK_INCOMING as usize => {
+                        should_refresh = true;
                         let checked = SendMessageW(ctx.ctrl_chk_incoming, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
                         let _ = save_selected_device_change(&ctx, |d| d.allow_incoming = checked);
                         let _ = ctx.native_tx.send(NativeCommand::RefreshPolicies);
                     }
                     x if x == ID_CHK_AUTOCONN as usize => {
+                        should_refresh = true;
                         let checked = SendMessageW(ctx.ctrl_chk_autoconn, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
                         let _ = save_selected_device_change(&ctx, |d| d.auto_connect = checked);
                         let _ = ctx.native_tx.send(NativeCommand::RefreshPolicies);
                     }
                     x if x == ID_CHK_HFP as usize => {
+                        should_refresh = true;
                         let checked = SendMessageW(ctx.ctrl_chk_hfp, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
                         if let Some((did, _, _)) = save_selected_device_change(&ctx, |d| d.mic_passthrough_hfp = checked) {
                             let (cid, is_conn) = {
@@ -974,14 +1090,17 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     x if x == ID_CHK_SYNC_VOL as usize => {
+                        should_refresh = true;
                         let checked = SendMessageW(ctx.ctrl_chk_sync_vol, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
                         let _ = save_selected_device_change(&ctx, |d| d.sync_volume = checked);
                         let _ = ctx.winusb_tx.send(WinUsbCommand::SetVolumeSync(checked));
                     }
                     x if x == ID_BTN_RESCAN_DONGLE as usize => {
+                        should_refresh = true;
                         let _ = ctx.winusb_tx.send(WinUsbCommand::RescanDongle);
                     }
                     x if x == ID_BTN_WINUSB_LISTEN as usize => {
+                        should_refresh = true;
                         let selected = ctx.mut_state.borrow().selected_device_id.clone();
                         let cfg = selected
                             .and_then(|id| ctx.state.lock().unwrap().config.devices.get(&id).cloned())
@@ -992,15 +1111,19 @@ unsafe extern "system" fn wnd_proc(
                         });
                     }
                     x if x == ID_BTN_PLAYPAUSE as usize || x == CMD_MEDIA_PLAY_PAUSE => {
+                        should_refresh = true;
                         let _ = ctx.media_tx.send(MediaCommand::PlayPause);
                     }
                     x if x == ID_BTN_NEXT as usize || x == CMD_MEDIA_NEXT => {
+                        should_refresh = true;
                         let _ = ctx.media_tx.send(MediaCommand::Next);
                     }
                     x if x == ID_BTN_PREV as usize || x == CMD_MEDIA_PREV => {
+                        should_refresh = true;
                         let _ = ctx.media_tx.send(MediaCommand::Previous);
                     }
                     x if x == ID_CHK_AUTOSTART as usize || x == CMD_TOGGLE_AUTOSTART => {
+                        should_refresh = true;
                         let new_val = if id == ID_CHK_AUTOSTART as usize {
                             SendMessageW(ctx.ctrl_chk_autostart, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize
                         } else {
@@ -1028,6 +1151,7 @@ unsafe extern "system" fn wnd_proc(
                         let _ = DestroyWindow(hwnd);
                     }
                     x if x >= CMD_DEVICE_BASE && x < CMD_DEVICE_BASE + tray_device_ids.len() => {
+                        should_refresh = true;
                         let did = tray_device_ids[x - CMD_DEVICE_BASE].clone();
                         let (is_conn, mut cfg, auto_switch_winusb) = {
                             let g = ctx.state.lock().unwrap();
@@ -1071,7 +1195,9 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
 
-            refresh_ui(hwnd);
+            if should_refresh {
+                refresh_ui(hwnd);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {

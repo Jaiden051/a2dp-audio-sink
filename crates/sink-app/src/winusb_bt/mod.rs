@@ -173,6 +173,7 @@ fn worker_loop(
                 refresh_dongle_status(&state);
             }
             WinUsbCommand::SendAvrcpPassThrough(_)
+            | WinUsbCommand::SetPreferredCodec(_)
             | WinUsbCommand::SetVolumeSync(_)
             | WinUsbCommand::RestartAudio => {}
         }
@@ -840,6 +841,7 @@ fn run_winusb_session(
     let mut passthrough_txn: u8 = 0;
     let mut last_streaming = false;
     let mut media_pkt_count: u64 = 0;
+    let mut last_endpoint_check = Instant::now();
     let mut next_cmd: Option<WinUsbCommand> = None;
 
     std::thread::scope(|scope| {
@@ -890,6 +892,36 @@ fn run_winusb_session(
 
             match ev {
                 SessionEvent::Cmd(c) => {
+                    if let WinUsbCommand::SetPreferredCodec(codec) = c {
+                        avdtp.preferred = codec;
+                        logger.line(&format!(
+                            "Codec preference changed to {} (connected={})",
+                            codec.label(),
+                            acl_handle.is_some()
+                        ));
+                        if let Some(h) = acl_handle {
+                            if !active_peer_mac.is_empty() {
+                                let mut p = Vec::with_capacity(3);
+                                p.extend_from_slice(&h.to_le_bytes());
+                                p.push(0x13);
+                                let _ = transport.send_hci_command(hci::HCI_DISCONNECT, &p);
+                                std::thread::sleep(Duration::from_millis(400));
+                                next_cmd = Some(WinUsbCommand::Connect {
+                                    device_id: active_dev_id.clone().unwrap_or_default(),
+                                    mac_address: active_peer_mac.clone(),
+                                    preferred_codec: codec,
+                                    sync_volume: avrcp.sync_volume,
+                                });
+                                break 'session;
+                            }
+                        }
+                        let mut g = state.lock().unwrap();
+                        g.status_banner =
+                            format!("WinUSB: codec preference set to {}", codec.label());
+                        drop(g);
+                        notify_ui(state);
+                        continue;
+                    }
                     if matches!(c, WinUsbCommand::RestartAudio) {
                         drop(player.take());
                         sbc_dec.reset();
@@ -943,6 +975,32 @@ fn run_winusb_session(
                     break 'session;
                 }
                 SessionEvent::Tick => {
+                    if last_endpoint_check.elapsed() >= Duration::from_millis(450) {
+                        last_endpoint_check = Instant::now();
+                        if let Some(cur_ep) = WasapiPlayer::default_endpoint_id() {
+                            let same = player
+                                .as_ref()
+                                .is_some_and(|p| p.endpoint_id() == cur_ep);
+                            if !same {
+                                drop(player.take());
+                                match WasapiPlayer::open_default() {
+                                    Ok(p) => {
+                                        logger.line(&format!(
+                                            "Windows default audio switched -> WASAPI reopened ({})",
+                                            p.format_summary()
+                                        ));
+                                        player = Some(p);
+                                    }
+                                    Err(e) => {
+                                        logger.line(&format!(
+                                            "Windows audio switch reopen FAILED: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if !avctp_initialized && l2cap.is_channel_ready(ChannelKind::Avctp) {
                         if let Some(h) = acl_handle {
                             avctp_initialized = true;
@@ -1351,8 +1409,21 @@ fn run_winusb_session(
                                         player.is_some()
                                     ));
                                 }
-                                if let Some(ref p) = player {
-                                    p.write_interleaved_stereo(&pcm, out_rate);
+                                let write_ok = if let Some(ref p) = player {
+                                    p.write_interleaved_stereo(&pcm, out_rate)
+                                } else {
+                                    false
+                                };
+                                if !write_ok && !pcm.is_empty() {
+                                    drop(player.take());
+                                    if let Ok(p) = WasapiPlayer::open_default() {
+                                        logger.line(&format!(
+                                            "WASAPI invalidated -> auto-reopened ({})",
+                                            p.format_summary()
+                                        ));
+                                        let _ = p.write_interleaved_stereo(&pcm, out_rate);
+                                        player = Some(p);
+                                    }
                                 }
                             }
                             ChannelKind::Avctp => {
@@ -1456,6 +1527,8 @@ fn handle_session_cmd(
             notify_ui(state);
             CmdOutcome::Continue
         }
-        WinUsbCommand::RescanDongle | WinUsbCommand::RestartAudio => CmdOutcome::Continue,
+        WinUsbCommand::RescanDongle
+        | WinUsbCommand::RestartAudio
+        | WinUsbCommand::SetPreferredCodec(_) => CmdOutcome::Continue,
     }
 }
